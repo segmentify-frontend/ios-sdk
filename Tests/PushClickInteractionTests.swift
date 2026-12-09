@@ -181,6 +181,33 @@ final class PushClickInteractionTests: XCTestCase {
         recording.handlePushClicked(twoButtonPayload(), actionIdentifier: "action1")
 
         XCTAssertEqual(recording.bodyTaps, 0)
+        XCTAssertEqual(recording.sentInteractions.count, 1)
+        XCTAssertEqual(recording.sentInteractions.first?.params, ["actionId": "action1"])
+    }
+
+    func testButtonOfAnAppCategoryIsHandledAsABodyTap() {
+        let recording = RecordingPushManager()
+        var opened: [URL] = []
+        SegmentifyManager.pushTargetOpener = { opened.append($0) }
+
+        recording.handlePushClicked(twoButtonPayload(category: "app_promo"), actionIdentifier: "action1")
+
+        XCTAssertEqual(recording.bodyTaps, 1)
+        XCTAssertTrue(recording.sentInteractions.isEmpty)
+        XCTAssertTrue(opened.isEmpty)
+    }
+
+    func testActionOfAnAppCategoryHasNoTargetAndNoActionId() throws {
+        let payload = twoButtonPayload(category: "app_promo")
+
+        XCTAssertNil(payload.actionTargetUrl(for: "action0"))
+        let model = try XCTUnwrap(SegmentifyManager.pushActionInteractionModel(payload: payload, actionIdentifier: "action0"))
+        XCTAssertTrue(model.params.isEmpty)
+    }
+
+    func testPayloadReadsTheCategoryFromAps() {
+        XCTAssertEqual(twoButtonPayload().category, "segmentify_2")
+        XCTAssertNil(SegmentifyPushPayload(userInfo: ["instanceId": "psh_abc"]).category)
     }
 
     func testHandlePushClickedWithDefaultTapOpensNothing() {
@@ -204,13 +231,14 @@ final class PushClickInteractionTests: XCTestCase {
         XCTAssertEqual(payload.actionTargetUrl(for: "action0"), "app://view")
         XCTAssertEqual(payload.actionTargetUrl(for: "action1"), "https://shop.example.com/shop?_sgm_campaign=psh_abc")
 
-        let untracked = SegmentifyPushPayload(userInfo: ["instanceId": "psh_abc", "actions": twoButtonActions])
+        let untracked = SegmentifyPushPayload(userInfo: ["instanceId": "psh_abc", "aps": ["category": "segmentify_2"], "actions": twoButtonActions])
         XCTAssertEqual(untracked.actionTargetUrl(for: "action1"), "https://shop.example.com/shop")
     }
 
     func testActionKeepsItsOwnTrackedUrlWhenAnEarlierItemIsDropped() {
         let payload = SegmentifyPushPayload(userInfo: [
             "instanceId": "psh_abc",
+            "aps": ["category": "segmentify_1"],
             "actions": "[{\"title\":\"No action key\",\"redirectUrl\":\"https://shop.example.com/broken\"},"
                 + "{\"action\":\"shop\",\"title\":\"Shop Now\",\"redirectUrl\":\"https://shop.example.com/shop\"}]",
             "actionUrls": "[\"https://shop.example.com/broken?_sgm_campaign=psh_abc\",\"https://shop.example.com/shop?_sgm_campaign=psh_abc\"]"
@@ -231,10 +259,11 @@ final class PushClickInteractionTests: XCTestCase {
     private let twoButtonActions = "[{\"action\":\"view\",\"title\":\"View\",\"redirectUrl\":\"https://shop.example.com/view\",\"deeplink\":\"app://view\"},"
         + "{\"action\":\"shop\",\"title\":\"Shop Now\",\"redirectUrl\":\"https://shop.example.com/shop\"}]"
 
-    private func twoButtonPayload() -> SegmentifyPushPayload {
+    private func twoButtonPayload(category: String = "segmentify_2") -> SegmentifyPushPayload {
         SegmentifyPushPayload(userInfo: [
             "instanceId": "psh_abc",
             "sgmVersion": "2",
+            "aps": ["category": category],
             "actions": twoButtonActions,
             "actionUrls": "[\"https://shop.example.com/view?_sgm_campaign=psh_abc\",\"https://shop.example.com/shop?_sgm_campaign=psh_abc\"]"
         ])
@@ -286,8 +315,13 @@ final class PushClickInteractionTests: XCTestCase {
 
 private final class RecordingPushManager: SegmentifyManager {
     var bodyTaps = 0
+    var sentInteractions: [NotificationModel] = []
 
     override func handlePushClicked(_ payload: SegmentifyPushPayload) {
         bodyTaps += 1
+    }
+
+    override func sendNotificationInteraction(segmentifyObject: NotificationModel) {
+        sentInteractions.append(segmentifyObject)
     }
 }
