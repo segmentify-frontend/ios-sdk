@@ -35,6 +35,7 @@ public struct SegmentifyPushPayload: Equatable {
     public internal(set) var actions: [SegmentifyPushAction]
     public internal(set) var actionUrls: [String]
     public internal(set) var providerType: ProviderType
+    public internal(set) var category: String?
 
     public var isV2: Bool {
         return sgmVersion != nil
@@ -45,12 +46,19 @@ public struct SegmentifyPushPayload: Equatable {
     }
 
     public func actionTargetUrl(for actionIdentifier: String) -> String? {
-        guard let index = PushActionCategories.actionIndex(for: actionIdentifier), actions.indices.contains(index) else {
+        guard let index = segmentifyActionIndex(for: actionIdentifier), actions.indices.contains(index) else {
             return nil
         }
         let action = actions[index]
         let trackedUrl = actionUrls.indices.contains(index) && !actionUrls[index].isEmpty ? actionUrls[index] : nil
         return action.deeplink ?? trackedUrl ?? action.redirectUrl
+    }
+
+    func segmentifyActionIndex(for actionIdentifier: String) -> Int? {
+        guard PushActionCategories.isSegmentifyCategory(category) else {
+            return nil
+        }
+        return PushActionCategories.actionIndex(for: actionIdentifier)
     }
 
     public init(userInfo: [AnyHashable: Any]) {
@@ -74,6 +82,7 @@ public struct SegmentifyPushPayload: Equatable {
         actions = parsedActions.map { $0.0 }
         actionUrls = parsedActions.map { $0.1 }
         providerType = userInfo["gcm.message_id"] != nil ? .FIREBASE : .APNS
+        category = SegmentifyPushPayload.string((userInfo["aps"] as? [String: Any])?["category"])
     }
 
     private static func string(_ value: Any?) -> String? {

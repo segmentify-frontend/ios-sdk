@@ -28,6 +28,10 @@ enum PushActionCategories {
         return titles(in: bundle)
     }
 
+    static func isSegmentifyCategory(_ categoryIdentifier: String?) -> Bool {
+        categoryIdentifier?.hasPrefix(categoryPrefix) ?? false
+    }
+
     static func actionIndex(for actionIdentifier: String) -> Int? {
         guard actionIdentifier.hasPrefix(actionPrefix),
               let index = Int(actionIdentifier.dropFirst(actionPrefix.count)),

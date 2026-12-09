@@ -39,7 +39,7 @@ extension SegmentifyManager {
         guard actionIdentifier != UNNotificationDismissActionIdentifier else {
             return
         }
-        guard PushActionCategories.actionIndex(for: actionIdentifier) != nil else {
+        guard payload.segmentifyActionIndex(for: actionIdentifier) != nil else {
             handlePushClicked(payload)
             return
         }
@@ -65,7 +65,7 @@ extension SegmentifyManager {
               let model = pushInteractionModel(payload: payload, type: .CLICK) else {
             return nil
         }
-        if PushActionCategories.actionIndex(for: actionIdentifier) != nil {
+        if payload.segmentifyActionIndex(for: actionIdentifier) != nil {
             model.params[PushActionCategories.actionIdParam] = actionIdentifier
         }
         return model
