@@ -18,6 +18,7 @@ public class NotificationModel: Codable {
     public var userId : String?
     public var providerType:ProviderType?
     public var sdkVersion:String?
+    var supportsActions:Bool?
     private var email:String?
     private var userName:String?
     private var osVersion:String?

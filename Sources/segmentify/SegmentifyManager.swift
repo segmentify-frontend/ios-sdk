@@ -130,6 +130,12 @@ public class SegmentifyManager : NSObject {
     public class func setPushConfig(dataCenterUrlPush : String) {
         SegmentifyManager.setup.dataCenterUrlPush = dataCenterUrlPush        
     }
+
+    static var pushActionsEnabled = false
+
+    public class func enablePushActions(_ enabled: Bool = true) {
+        SegmentifyManager.pushActionsEnabled = enabled
+    }
     
     public class func sharedManager() -> SegmentifyManager {
         if segmentifySharedInstance == nil {
@@ -1054,19 +1060,19 @@ public class SegmentifyManager : NSObject {
         sendPushInteraction(payload: payload, type: .VIEW)
     }
 
-    open func handlePushClicked(_ payload: SegmentifyPushPayload) {
-        sendPushInteraction(payload: payload, type: .CLICK)
+    open func handlePushClicked(_ payload: SegmentifyPushPayload, actionIdentifier: String? = nil) {
+        sendPushInteraction(payload: payload, type: .CLICK, actionIdentifier: actionIdentifier)
     }
 
-    private func sendPushInteraction(payload: SegmentifyPushPayload, type: NotificationType) {
-        guard let model = SegmentifyManager.pushInteractionModel(payload: payload, type: type) else {
+    private func sendPushInteraction(payload: SegmentifyPushPayload, type: NotificationType, actionIdentifier: String? = nil) {
+        guard let model = SegmentifyManager.pushInteractionModel(payload: payload, type: type, actionIdentifier: actionIdentifier) else {
             print("Error - push payload has no instanceId, push \(type.rawValue) event is not sent")
             return
         }
         sendNotificationInteraction(segmentifyObject: model)
     }
 
-    static func pushInteractionModel(payload: SegmentifyPushPayload, type: NotificationType) -> NotificationModel? {
+    static func pushInteractionModel(payload: SegmentifyPushPayload, type: NotificationType, actionIdentifier: String? = nil) -> NotificationModel? {
         guard let instanceId = payload.instanceId else {
             return nil
         }
@@ -1074,11 +1080,15 @@ public class SegmentifyManager : NSObject {
         model.type = type
         model.instanceId = instanceId
         model.providerType = payload.providerType
+        if type == .CLICK, let actionId = actionIdentifier, actionId.hasPrefix("action") {
+            model.params["actionId"] = actionId
+        }
         return model
     }
 
     static func subscriptionBody(for segmentifyObject: NotificationModel) -> Data? {
         segmentifyObject.sdkVersion = SegmentifyManager.registrationSdkVersion(for: segmentifyObject.type)
+        segmentifyObject.supportsActions = segmentifyObject.type == .PERMISSION_INFO && SegmentifyManager.pushActionsEnabled ? true : nil
         return try? JSONEncoder().encode(segmentifyObject)
     }
 

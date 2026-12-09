@@ -180,6 +180,37 @@ final class SegmentifyPushPayloadTests: XCTestCase {
         XCTAssertNil(json["sdkVersion"])
     }
 
+    func testPermissionInfoCarriesSupportsActionsOnlyWhenEnabled() throws {
+        let model = NotificationModel()
+        model.type = .PERMISSION_INFO
+        model.deviceToken = "device-token"
+
+        let before = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(SegmentifyManager.subscriptionBody(for: model))) as? [String: Any])
+        XCTAssertNil(before["supportsActions"])
+
+        SegmentifyManager.enablePushActions()
+        defer { SegmentifyManager.enablePushActions(false) }
+        let after = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(SegmentifyManager.subscriptionBody(for: model))) as? [String: Any])
+        XCTAssertEqual(after["supportsActions"] as? Bool, true)
+
+        model.type = .VIEW
+        let view = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(SegmentifyManager.subscriptionBody(for: model))) as? [String: Any])
+        XCTAssertNil(view["supportsActions"])
+    }
+
+    func testClickCarriesTappedButtonActionId() throws {
+        let payload = SegmentifyPushPayload(userInfo: ["instanceId": "psh_abc"])
+
+        let button = try XCTUnwrap(SegmentifyManager.pushInteractionModel(payload: payload, type: .CLICK, actionIdentifier: "action1"))
+        XCTAssertEqual(button.params["actionId"], "action1")
+
+        let body = try XCTUnwrap(SegmentifyManager.pushInteractionModel(payload: payload, type: .CLICK, actionIdentifier: "com.apple.UNNotificationDefaultActionIdentifier"))
+        XCTAssertNil(body.params["actionId"])
+
+        let view = try XCTUnwrap(SegmentifyManager.pushInteractionModel(payload: payload, type: .VIEW, actionIdentifier: "action0"))
+        XCTAssertNil(view.params["actionId"])
+    }
+
     func testInteractionsDoNotCarrySdkVersion() {
         XCTAssertNil(SegmentifyManager.registrationSdkVersion(for: .VIEW))
         XCTAssertNil(SegmentifyManager.registrationSdkVersion(for: .CLICK))
