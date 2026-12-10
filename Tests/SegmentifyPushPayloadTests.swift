@@ -1,4 +1,5 @@
 import XCTest
+import UserNotifications
 @testable import Segmentify
 
 final class SegmentifyPushPayloadTests: XCTestCase {
@@ -180,6 +181,106 @@ final class SegmentifyPushPayloadTests: XCTestCase {
         XCTAssertNil(json["sdkVersion"])
     }
 
+    func testPermissionInfoCarriesSupportsActionsOnlyWhenSet() throws {
+        defer { SegmentifyManager.pushActionsEnabled = nil }
+        let model = NotificationModel()
+        model.type = .PERMISSION_INFO
+        model.deviceToken = "device-token"
+        func body() throws -> [String: Any] {
+            try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(SegmentifyManager.subscriptionBody(for: model))) as? [String: Any])
+        }
+
+        XCTAssertNil(try body()["supportsActions"])
+
+        SegmentifyManager.enablePushActions()
+        XCTAssertEqual(try body()["supportsActions"] as? Bool, true)
+
+        SegmentifyManager.enablePushActions(false)
+        XCTAssertEqual(try body()["supportsActions"] as? Bool, false)
+
+        SegmentifyManager.enablePushActions()
+        model.type = .VIEW
+        XCTAssertNil(try body()["supportsActions"])
+    }
+
+    func testPushActionContractValues() {
+        XCTAssertEqual(SegmentifyPushAction.identifiers, ["action0", "action1"])
+        XCTAssertEqual(SegmentifyPushPayload.categoryPrefix, "segmentify_")
+        XCTAssertEqual(SegmentifyPushPayload.categories, ["segmentify_1", "segmentify_2"])
+    }
+
+    func testClickCarriesTappedButtonActionId() throws {
+        let payload = SegmentifyPushPayload(userInfo: ["instanceId": "psh_abc", "aps": ["category": "segmentify_2"]])
+        XCTAssertEqual(payload.category, "segmentify_2")
+
+        let button = try XCTUnwrap(SegmentifyManager.pushInteractionModel(payload: payload, type: .CLICK, actionIdentifier: "action1"))
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(button)) as? [String: Any])
+        XCTAssertEqual(json["params"] as? [String: String], ["actionId": "action1"])
+
+        let body = try XCTUnwrap(SegmentifyManager.pushInteractionModel(payload: payload, type: .CLICK, actionIdentifier: "com.apple.UNNotificationDefaultActionIdentifier"))
+        XCTAssertNil(body.params["actionId"])
+
+        let view = try XCTUnwrap(SegmentifyManager.pushInteractionModel(payload: payload, type: .VIEW, actionIdentifier: "action0"))
+        XCTAssertNil(view.params["actionId"])
+    }
+
+    func testActionOfAnAppCategoryHasNoActionId() throws {
+        let appCategory = SegmentifyPushPayload(userInfo: ["instanceId": "psh_abc", "aps": ["category": "chat_reply"]])
+        let model = try XCTUnwrap(SegmentifyManager.pushInteractionModel(payload: appCategory, type: .CLICK, actionIdentifier: "action0"))
+        XCTAssertNil(model.params["actionId"])
+
+        let segmentify = SegmentifyPushPayload(userInfo: ["instanceId": "psh_abc", "aps": ["category": "segmentify_1"]])
+        let other = try XCTUnwrap(SegmentifyManager.pushInteractionModel(payload: segmentify, type: .CLICK, actionIdentifier: "actionReply"))
+        XCTAssertNil(other.params["actionId"])
+    }
+
+    func testNonButtonTapGoesThroughTheOverridableHandlePushClicked() {
+        let manager = RecordingPushManager()
+        let payload = SegmentifyPushPayload(userInfo: ["instanceId": "psh_abc", "aps": ["category": "segmentify_2"]])
+
+        manager.handlePushClicked(payload, actionIdentifier: "com.apple.UNNotificationDefaultActionIdentifier")
+        XCTAssertEqual(manager.bodyTaps, 1)
+        XCTAssertEqual(manager.sent.first?.params, [:])
+
+        manager.handlePushClicked(payload, actionIdentifier: "action1")
+        XCTAssertEqual(manager.bodyTaps, 1)
+        XCTAssertEqual(manager.sent.count, 2)
+        XCTAssertEqual(manager.sent.last?.params, ["actionId": "action1"])
+    }
+
+    func testDismissSendsNothing() {
+        let manager = RecordingPushManager()
+        let payload = SegmentifyPushPayload(userInfo: ["instanceId": "psh_abc", "aps": ["category": "segmentify_2"]])
+
+        manager.handlePushClicked(payload, actionIdentifier: UNNotificationDismissActionIdentifier)
+        XCTAssertEqual(manager.bodyTaps, 0)
+        XCTAssertTrue(manager.sent.isEmpty)
+    }
+
+    func testBodyTapWithPushActionsEnabledHasNoActionId() {
+        SegmentifyManager.enablePushActions()
+        defer { SegmentifyManager.pushActionsEnabled = nil }
+        let manager = RecordingPushManager()
+        let payload = SegmentifyPushPayload(userInfo: ["instanceId": "psh_abc", "aps": ["category": "segmentify_1"]])
+
+        manager.handlePushClicked(payload, actionIdentifier: UNNotificationDefaultActionIdentifier)
+        XCTAssertEqual(manager.sent.count, 1)
+        XCTAssertNil(manager.sent.first?.params["actionId"])
+    }
+
+    func testActionUrlsKeepTheirPositions() {
+        let payload = SegmentifyPushPayload(userInfo: [
+            "actions": "[{\"title\":\"Broken\"},{\"action\":\"action1\",\"title\":\"Shop\"}]",
+            "actionUrls": "[\"https://example.com/broken\",\"https://example.com/shop\"]"
+        ])
+        XCTAssertEqual(payload.actions.map { $0.action }, ["action1"])
+        XCTAssertEqual(payload.actionUrls, ["https://example.com/broken", "https://example.com/shop"])
+
+        let native = SegmentifyPushPayload(userInfo: ["actionUrls": ["https://example.com/a"]])
+        XCTAssertEqual(native.actionUrls, ["https://example.com/a"])
+        XCTAssertEqual(SegmentifyPushPayload(userInfo: [:]).actionUrls, [])
+    }
+
     func testInteractionsDoNotCarrySdkVersion() {
         XCTAssertNil(SegmentifyManager.registrationSdkVersion(for: .VIEW))
         XCTAssertNil(SegmentifyManager.registrationSdkVersion(for: .CLICK))
@@ -193,5 +294,19 @@ private extension SegmentifyPushPayload {
         copy.tag = nil
         copy.userId = nil
         return copy
+    }
+}
+
+private final class RecordingPushManager: SegmentifyManager {
+    var bodyTaps = 0
+    var sent: [NotificationModel] = []
+
+    override func handlePushClicked(_ payload: SegmentifyPushPayload) {
+        bodyTaps += 1
+        super.handlePushClicked(payload)
+    }
+
+    override func sendNotificationInteraction(segmentifyObject: NotificationModel) {
+        sent.append(segmentifyObject)
     }
 }
