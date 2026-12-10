@@ -79,40 +79,63 @@ Set the delegate at launch: `UNUserNotificationCenter.current().delegate = self`
 
 Segmentify push campaigns can carry up to two buttons. The SDK does not display them: your app registers the notification categories, sets the button titles and opens the links. The SDK tells Segmentify that the app can show buttons and reports which button was tapped.
 
-Call this before sending the token, at every launch:
+### Turn it on
+
+A button push has `aps.category` `segmentify_1` (one button) or `segmentify_2` (two buttons), and the buttons have the identifiers `action0` and `action1`. The SDK exposes these values as `SegmentifyPushPayload.categories`, `SegmentifyPushPayload.categoryPrefix` and `SegmentifyPushAction.identifiers`; use them instead of typing the strings. A typo in a category or identifier fails silently: the push arrives without buttons.
+
+Register the categories first, then call `enablePushActions()`, then send the token:
 
 ```swift
-SegmentifyManager.enablePushActions()
-```
-
-The `PERMISSION_INFO` registration then carries `supportsActions: true`, and Segmentify sends button pushes to this device. Call it only after your app registers the categories below, or pushes arrive without buttons.
-
-A button push has `aps.category` `segmentify_1` (one button) or `segmentify_2` (two buttons). The button identifiers are `action0` and `action1`. Register both categories with your own in a single `setNotificationCategories` call:
-
-```swift
-let first = UNNotificationAction(identifier: "action0", title: "View", options: [.foreground])
-let second = UNNotificationAction(identifier: "action1", title: "Shop Now", options: [.foreground])
+let titles = ["View", "Shop Now"]
+let actions = zip(SegmentifyPushAction.identifiers, titles).map {
+    UNNotificationAction(identifier: $0, title: $1, options: [.foreground])
+}
 UNUserNotificationCenter.current().setNotificationCategories([
-    UNNotificationCategory(identifier: "segmentify_1", actions: [first], intentIdentifiers: []),
-    UNNotificationCategory(identifier: "segmentify_2", actions: [first, second], intentIdentifiers: [])
-    // your app's own categories
+    UNNotificationCategory(identifier: SegmentifyPushPayload.categories[0], actions: [actions[0]], intentIdentifiers: []),
+    UNNotificationCategory(identifier: SegmentifyPushPayload.categories[1], actions: actions, intentIdentifiers: [])
+    // your app's own categories, in the same call
 ])
+SegmentifyManager.enablePushActions()
+// then send the token as in "Register the device token"
 ```
 
-Pass the tapped action to the SDK:
+The `PERMISSION_INFO` registration then carries `supportsActions: true`, and Segmentify sends button pushes to this device.
+
+:::caution
+The flag is not stored. Segmentify updates `supportsActions` on **every** registration and stores a missing value as `false`, so call `enablePushActions()` before every registration, including a token refresh (`messaging(_:didReceiveRegistrationToken:)` or `application(_:didRegisterForRemoteNotificationsWithDeviceToken:)`) that can fire before your own launch code. One registration without it switches the device back to pushes without buttons.
+:::
+
+To turn it off, for example after an app update that removes the categories, call `SegmentifyManager.enablePushActions(false)`. The next registration sends `supportsActions: false`.
+
+### Report the tapped button
 
 ```swift
 SegmentifyManager.sharedManager().handlePushClicked(payload, actionIdentifier: response.actionIdentifier)
 ```
 
-A tap on `action0` or `action1` of a `segmentify_` category is reported as a click with `params.actionId`. A dismiss (`UNNotificationDismissActionIdentifier`) sends nothing. Any other tap, including a tap on the notification itself, is reported like `handlePushClicked(payload)`.
+A tap on `action0` or `action1` of a `segmentify_` category is reported as a click with `params.actionId`. A dismiss (`UNNotificationDismissActionIdentifier`) sends nothing. Any other action, including a tap on the notification itself, is reported like `handlePushClicked(payload)`.
 
-Find the tapped button by its identifier, not by its position in `payload.actions`, since items without an `action` are left out. `payload.actionUrls` keeps the positions the push was sent with, so `actionUrls[0]` is the tracked link of `action0` and `actionUrls[1]` of `action1`:
+### Open the link
+
+Your app decides what to open. Use this order, the same as the React Native SDK:
+
+- **Button tap:** the button's `deeplink`, else its `actionUrls` entry, else its `redirectUrl`.
+- **Body tap:** the push's `deeplink`, else its `redirectUrl` (`payload.targetUrl`).
+
+Find the button by its identifier, not by its position in `payload.actions`, since items without an `action` are left out. `payload.actionUrls` keeps the positions the push was sent with: `actionUrls[0]` is the tracked link of `action0` and `actionUrls[1]` of `action1`. An empty string, or a missing entry, means there is no tracked link for that button.
 
 ```swift
-let button = payload.actions.first { $0.action == response.actionIdentifier }
-let index = Int(response.actionIdentifier.dropFirst("action".count))
-let trackedUrl = index.flatMap { payload.actionUrls.indices.contains($0) ? payload.actionUrls[$0] : nil }
+func buttonLink(_ payload: SegmentifyPushPayload, _ identifier: String) -> String? {
+    guard payload.category?.hasPrefix(SegmentifyPushPayload.categoryPrefix) == true,
+          let index = SegmentifyPushAction.identifiers.firstIndex(of: identifier),
+          let button = payload.actions.first(where: { $0.action == identifier }) else {
+        return nil
+    }
+    let tracked = payload.actionUrls.indices.contains(index) ? payload.actionUrls[index] : ""
+    return button.deeplink ?? (tracked.isEmpty ? nil : tracked) ?? button.redirectUrl
+}
+
+let target = buttonLink(payload, response.actionIdentifier) ?? payload.targetUrl
 ```
 
 ## The payload

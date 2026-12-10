@@ -181,22 +181,32 @@ final class SegmentifyPushPayloadTests: XCTestCase {
         XCTAssertNil(json["sdkVersion"])
     }
 
-    func testPermissionInfoCarriesSupportsActionsOnlyWhenEnabled() throws {
+    func testPermissionInfoCarriesSupportsActionsOnlyWhenSet() throws {
+        defer { SegmentifyManager.pushActionsEnabled = nil }
         let model = NotificationModel()
         model.type = .PERMISSION_INFO
         model.deviceToken = "device-token"
+        func body() throws -> [String: Any] {
+            try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(SegmentifyManager.subscriptionBody(for: model))) as? [String: Any])
+        }
 
-        let before = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(SegmentifyManager.subscriptionBody(for: model))) as? [String: Any])
-        XCTAssertNil(before["supportsActions"])
+        XCTAssertNil(try body()["supportsActions"])
 
         SegmentifyManager.enablePushActions()
-        defer { SegmentifyManager.enablePushActions(false) }
-        let after = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(SegmentifyManager.subscriptionBody(for: model))) as? [String: Any])
-        XCTAssertEqual(after["supportsActions"] as? Bool, true)
+        XCTAssertEqual(try body()["supportsActions"] as? Bool, true)
 
+        SegmentifyManager.enablePushActions(false)
+        XCTAssertEqual(try body()["supportsActions"] as? Bool, false)
+
+        SegmentifyManager.enablePushActions()
         model.type = .VIEW
-        let view = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(SegmentifyManager.subscriptionBody(for: model))) as? [String: Any])
-        XCTAssertNil(view["supportsActions"])
+        XCTAssertNil(try body()["supportsActions"])
+    }
+
+    func testPushActionContractValues() {
+        XCTAssertEqual(SegmentifyPushAction.identifiers, ["action0", "action1"])
+        XCTAssertEqual(SegmentifyPushPayload.categoryPrefix, "segmentify_")
+        XCTAssertEqual(SegmentifyPushPayload.categories, ["segmentify_1", "segmentify_2"])
     }
 
     func testClickCarriesTappedButtonActionId() throws {
@@ -249,7 +259,7 @@ final class SegmentifyPushPayloadTests: XCTestCase {
 
     func testBodyTapWithPushActionsEnabledHasNoActionId() {
         SegmentifyManager.enablePushActions()
-        defer { SegmentifyManager.enablePushActions(false) }
+        defer { SegmentifyManager.pushActionsEnabled = nil }
         let manager = RecordingPushManager()
         let payload = SegmentifyPushPayload(userInfo: ["instanceId": "psh_abc", "aps": ["category": "segmentify_1"]])
 

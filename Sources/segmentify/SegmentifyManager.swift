@@ -135,18 +135,26 @@ public class SegmentifyManager : NSObject {
     }
 
     private static let pushActionsLock = NSLock()
-    private static var pushActionsFlag = false
+    private static var pushActionsFlag: Bool?
 
-    static var pushActionsEnabled: Bool {
-        pushActionsLock.lock()
-        defer { pushActionsLock.unlock() }
-        return pushActionsFlag
+    static var pushActionsEnabled: Bool? {
+        get {
+            pushActionsLock.lock()
+            defer { pushActionsLock.unlock() }
+            return pushActionsFlag
+        }
+        set {
+            pushActionsLock.lock()
+            pushActionsFlag = newValue
+            pushActionsLock.unlock()
+        }
     }
 
+    /// Sends `supportsActions` with every push registration (`PERMISSION_INFO`) from now on.
+    /// The value is not stored: set it before every registration, including token refreshes, and only after the app registers the `segmentify_1` and `segmentify_2` categories. A registration without it is stored as `false`.
+    /// - Parameter enabled: `false` sends `supportsActions: false` on the next registration.
     public class func enablePushActions(_ enabled: Bool = true) {
-        pushActionsLock.lock()
-        pushActionsFlag = enabled
-        pushActionsLock.unlock()
+        SegmentifyManager.pushActionsEnabled = enabled
     }
     
     public class func sharedManager() -> SegmentifyManager {
@@ -1076,6 +1084,8 @@ public class SegmentifyManager : NSObject {
         sendPushInteraction(payload: payload, type: .CLICK)
     }
 
+    /// Reports a tap on a push with the action the user picked (`response.actionIdentifier`).
+    /// `action0` or `action1` of a `segmentify_` category sends a CLICK with `params.actionId`. A dismiss sends nothing. Any other action is reported like `handlePushClicked(_:)`.
     open func handlePushClicked(_ payload: SegmentifyPushPayload, actionIdentifier: String) {
         if actionIdentifier == SegmentifyManager.dismissActionIdentifier {
             return
@@ -1096,7 +1106,7 @@ public class SegmentifyManager : NSObject {
     }()
 
     static func isPushAction(_ actionIdentifier: String, of payload: SegmentifyPushPayload) -> Bool {
-        return ["action0", "action1"].contains(actionIdentifier) && payload.category?.hasPrefix("segmentify_") == true
+        return SegmentifyPushAction.identifiers.contains(actionIdentifier) && payload.category?.hasPrefix(SegmentifyPushPayload.categoryPrefix) == true
     }
 
     private func sendPushInteraction(payload: SegmentifyPushPayload, type: NotificationType, actionIdentifier: String? = nil) {
@@ -1123,7 +1133,7 @@ public class SegmentifyManager : NSObject {
 
     static func subscriptionBody(for segmentifyObject: NotificationModel) -> Data? {
         segmentifyObject.sdkVersion = SegmentifyManager.registrationSdkVersion(for: segmentifyObject.type)
-        segmentifyObject.supportsActions = segmentifyObject.type == .PERMISSION_INFO && SegmentifyManager.pushActionsEnabled ? true : nil
+        segmentifyObject.supportsActions = segmentifyObject.type == .PERMISSION_INFO ? SegmentifyManager.pushActionsEnabled : nil
         return try? JSONEncoder().encode(segmentifyObject)
     }
 

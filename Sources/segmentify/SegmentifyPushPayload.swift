@@ -5,6 +5,8 @@
 import Foundation
 
 public struct SegmentifyPushAction: Equatable {
+    public static let identifiers = ["action0", "action1"]
+
     public let action: String
     public let title: String
     public let icon: String?
@@ -21,6 +23,9 @@ public struct SegmentifyPushAction: Equatable {
 }
 
 public struct SegmentifyPushPayload: Equatable {
+    public static let categoryPrefix = "segmentify_"
+    public static let categories = ["segmentify_1", "segmentify_2"]
+
     public internal(set) var sgmVersion: String?
     public internal(set) var title: String
     public internal(set) var message: String
