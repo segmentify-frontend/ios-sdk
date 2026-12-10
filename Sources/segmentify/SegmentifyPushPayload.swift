@@ -33,6 +33,7 @@ public struct SegmentifyPushPayload: Equatable {
     public internal(set) var dataCenterUrl: String?
     public internal(set) var userId: String?
     public internal(set) var actions: [SegmentifyPushAction]
+    public internal(set) var category: String?
     public internal(set) var providerType: ProviderType
 
     public var isV2: Bool {
@@ -58,6 +59,7 @@ public struct SegmentifyPushPayload: Equatable {
         dataCenterUrl = SegmentifyPushPayload.string(userInfo["dataCenterUrl"])
         userId = SegmentifyPushPayload.string(userInfo["userId"])
         actions = SegmentifyPushPayload.actions(from: userInfo["actions"])
+        category = SegmentifyPushPayload.string((userInfo["aps"] as? [String: Any])?["category"])
         providerType = userInfo["gcm.message_id"] != nil ? .FIREBASE : .APNS
     }
 

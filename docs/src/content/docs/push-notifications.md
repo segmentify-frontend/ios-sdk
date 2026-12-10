@@ -75,6 +75,40 @@ Set the delegate at launch: `UNUserNotificationCenter.current().delegate = self`
 
 `handlePushReceived` reports a view and `handlePushClicked` reports a click. Both need the payload's `instanceId`; a message without one is not a Segmentify campaign and is ignored.
 
+## Action buttons
+
+Segmentify push campaigns can carry up to two buttons. The SDK does not display them: your app registers the notification categories, sets the button titles and opens the links. The SDK tells Segmentify that the app can show buttons and reports which button was tapped.
+
+Call this before sending the token, at every launch:
+
+```swift
+SegmentifyManager.enablePushActions()
+```
+
+The `PERMISSION_INFO` registration then carries `supportsActions: true`, and Segmentify sends button pushes to this device. Call it only after your app registers the categories below, or pushes arrive without buttons.
+
+A button push has `aps.category` `segmentify_1` (one button) or `segmentify_2` (two buttons). The button identifiers are `action0` and `action1`. Register both categories with your own in a single `setNotificationCategories` call:
+
+```swift
+let first = UNNotificationAction(identifier: "action0", title: "View", options: [.foreground])
+let second = UNNotificationAction(identifier: "action1", title: "Shop Now", options: [.foreground])
+UNUserNotificationCenter.current().setNotificationCategories([
+    UNNotificationCategory(identifier: "segmentify_1", actions: [first], intentIdentifiers: []),
+    UNNotificationCategory(identifier: "segmentify_2", actions: [first, second], intentIdentifiers: [])
+    // your app's own categories
+])
+```
+
+Pass the tapped action to the SDK:
+
+```swift
+SegmentifyManager.sharedManager().handlePushClicked(payload, actionIdentifier: response.actionIdentifier)
+```
+
+A tap on `action0` or `action1` of a `segmentify_` category is reported as a click with `params.actionId`. Any other tap, including a tap on the notification itself, is reported like `handlePushClicked(payload)`.
+
+`payload.actions[i]` holds the title and links of button `action{i}`. The tracked link of each button is in the `actionUrls` key of `userInfo`, a JSON array in the same order.
+
 ## The payload
 
 | Property | Type | Description |
@@ -86,6 +120,7 @@ Set the delegate at launch: `UNUserNotificationCenter.current().delegate = self`
 | `instanceId` | `String?` | ID of the push campaign. Needed to report views and clicks. |
 | `tag` | `String?` | Notification tag. |
 | `actions` | `[SegmentifyPushAction]` | Action buttons, each with `action`, `title`, `icon`, `redirectUrl`, `deeplink`. |
+| `category` | `String?` | `aps.category`: `segmentify_1` or `segmentify_2` for a button push. |
 | `providerType` | `ProviderType` | `.FIREBASE` or `.APNS`, detected from the message. |
 | `isV2` | `Bool` | Whether the message uses the current payload format. |
 

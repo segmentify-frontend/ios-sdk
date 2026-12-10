@@ -1060,8 +1060,20 @@ public class SegmentifyManager : NSObject {
         sendPushInteraction(payload: payload, type: .VIEW)
     }
 
-    open func handlePushClicked(_ payload: SegmentifyPushPayload, actionIdentifier: String? = nil) {
+    open func handlePushClicked(_ payload: SegmentifyPushPayload) {
+        sendPushInteraction(payload: payload, type: .CLICK)
+    }
+
+    open func handlePushClicked(_ payload: SegmentifyPushPayload, actionIdentifier: String) {
+        guard SegmentifyManager.isPushAction(actionIdentifier, of: payload) else {
+            handlePushClicked(payload)
+            return
+        }
         sendPushInteraction(payload: payload, type: .CLICK, actionIdentifier: actionIdentifier)
+    }
+
+    static func isPushAction(_ actionIdentifier: String, of payload: SegmentifyPushPayload) -> Bool {
+        return ["action0", "action1"].contains(actionIdentifier) && payload.category?.hasPrefix("segmentify_") == true
     }
 
     private func sendPushInteraction(payload: SegmentifyPushPayload, type: NotificationType, actionIdentifier: String? = nil) {
@@ -1080,7 +1092,7 @@ public class SegmentifyManager : NSObject {
         model.type = type
         model.instanceId = instanceId
         model.providerType = payload.providerType
-        if type == .CLICK, let actionId = actionIdentifier, actionId.hasPrefix("action") {
+        if type == .CLICK, let actionId = actionIdentifier, isPushAction(actionId, of: payload) {
             model.params["actionId"] = actionId
         }
         return model
