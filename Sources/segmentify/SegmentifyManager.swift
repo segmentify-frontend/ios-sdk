@@ -6,6 +6,9 @@ import Foundation
 #if canImport(UIKit)
 import UIKit
 #endif
+#if canImport(UserNotifications)
+import UserNotifications
+#endif
 
 enum SearchCodingKeys: String, CodingKey {
     case search
@@ -131,10 +134,19 @@ public class SegmentifyManager : NSObject {
         SegmentifyManager.setup.dataCenterUrlPush = dataCenterUrlPush        
     }
 
-    static var pushActionsEnabled = false
+    private static let pushActionsLock = NSLock()
+    private static var pushActionsFlag = false
+
+    static var pushActionsEnabled: Bool {
+        pushActionsLock.lock()
+        defer { pushActionsLock.unlock() }
+        return pushActionsFlag
+    }
 
     public class func enablePushActions(_ enabled: Bool = true) {
-        SegmentifyManager.pushActionsEnabled = enabled
+        pushActionsLock.lock()
+        pushActionsFlag = enabled
+        pushActionsLock.unlock()
     }
     
     public class func sharedManager() -> SegmentifyManager {
@@ -1065,12 +1077,23 @@ public class SegmentifyManager : NSObject {
     }
 
     open func handlePushClicked(_ payload: SegmentifyPushPayload, actionIdentifier: String) {
+        if actionIdentifier == SegmentifyManager.dismissActionIdentifier {
+            return
+        }
         guard SegmentifyManager.isPushAction(actionIdentifier, of: payload) else {
             handlePushClicked(payload)
             return
         }
         sendPushInteraction(payload: payload, type: .CLICK, actionIdentifier: actionIdentifier)
     }
+
+    static let dismissActionIdentifier: String = {
+        #if canImport(UserNotifications)
+        return UNNotificationDismissActionIdentifier
+        #else
+        return "com.apple.UNNotificationDismissActionIdentifier"
+        #endif
+    }()
 
     static func isPushAction(_ actionIdentifier: String, of payload: SegmentifyPushPayload) -> Bool {
         return ["action0", "action1"].contains(actionIdentifier) && payload.category?.hasPrefix("segmentify_") == true

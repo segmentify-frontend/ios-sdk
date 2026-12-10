@@ -1,4 +1,5 @@
 import XCTest
+import UserNotifications
 @testable import Segmentify
 
 final class SegmentifyPushPayloadTests: XCTestCase {
@@ -235,6 +236,39 @@ final class SegmentifyPushPayloadTests: XCTestCase {
         XCTAssertEqual(manager.bodyTaps, 1)
         XCTAssertEqual(manager.sent.count, 2)
         XCTAssertEqual(manager.sent.last?.params, ["actionId": "action1"])
+    }
+
+    func testDismissSendsNothing() {
+        let manager = RecordingPushManager()
+        let payload = SegmentifyPushPayload(userInfo: ["instanceId": "psh_abc", "aps": ["category": "segmentify_2"]])
+
+        manager.handlePushClicked(payload, actionIdentifier: UNNotificationDismissActionIdentifier)
+        XCTAssertEqual(manager.bodyTaps, 0)
+        XCTAssertTrue(manager.sent.isEmpty)
+    }
+
+    func testBodyTapWithPushActionsEnabledHasNoActionId() {
+        SegmentifyManager.enablePushActions()
+        defer { SegmentifyManager.enablePushActions(false) }
+        let manager = RecordingPushManager()
+        let payload = SegmentifyPushPayload(userInfo: ["instanceId": "psh_abc", "aps": ["category": "segmentify_1"]])
+
+        manager.handlePushClicked(payload, actionIdentifier: UNNotificationDefaultActionIdentifier)
+        XCTAssertEqual(manager.sent.count, 1)
+        XCTAssertNil(manager.sent.first?.params["actionId"])
+    }
+
+    func testActionUrlsKeepTheirPositions() {
+        let payload = SegmentifyPushPayload(userInfo: [
+            "actions": "[{\"title\":\"Broken\"},{\"action\":\"action1\",\"title\":\"Shop\"}]",
+            "actionUrls": "[\"https://example.com/broken\",\"https://example.com/shop\"]"
+        ])
+        XCTAssertEqual(payload.actions.map { $0.action }, ["action1"])
+        XCTAssertEqual(payload.actionUrls, ["https://example.com/broken", "https://example.com/shop"])
+
+        let native = SegmentifyPushPayload(userInfo: ["actionUrls": ["https://example.com/a"]])
+        XCTAssertEqual(native.actionUrls, ["https://example.com/a"])
+        XCTAssertEqual(SegmentifyPushPayload(userInfo: [:]).actionUrls, [])
     }
 
     func testInteractionsDoNotCarrySdkVersion() {

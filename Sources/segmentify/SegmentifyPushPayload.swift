@@ -33,6 +33,7 @@ public struct SegmentifyPushPayload: Equatable {
     public internal(set) var dataCenterUrl: String?
     public internal(set) var userId: String?
     public internal(set) var actions: [SegmentifyPushAction]
+    public internal(set) var actionUrls: [String]
     public internal(set) var category: String?
     public internal(set) var providerType: ProviderType
 
@@ -59,6 +60,7 @@ public struct SegmentifyPushPayload: Equatable {
         dataCenterUrl = SegmentifyPushPayload.string(userInfo["dataCenterUrl"])
         userId = SegmentifyPushPayload.string(userInfo["userId"])
         actions = SegmentifyPushPayload.actions(from: userInfo["actions"])
+        actionUrls = SegmentifyPushPayload.list(from: userInfo["actionUrls"]).map { SegmentifyPushPayload.string($0) ?? "" }
         category = SegmentifyPushPayload.string((userInfo["aps"] as? [String: Any])?["category"])
         providerType = userInfo["gcm.message_id"] != nil ? .FIREBASE : .APNS
     }
@@ -89,19 +91,19 @@ public struct SegmentifyPushPayload: Equatable {
         return aps["alert"] as? [String: Any] ?? [:]
     }
 
-    private static func actions(from value: Any?) -> [SegmentifyPushAction] {
-        var items: Any? = value
+    private static func list(from value: Any?) -> [Any] {
         if let json = value as? String {
             guard let data = json.data(using: .utf8),
                   let parsed = try? JSONSerialization.jsonObject(with: data) else {
                 return []
             }
-            items = parsed
+            return parsed as? [Any] ?? []
         }
-        guard let list = items as? [Any] else {
-            return []
-        }
-        return list.compactMap { item in
+        return value as? [Any] ?? []
+    }
+
+    private static func actions(from value: Any?) -> [SegmentifyPushAction] {
+        return list(from: value).compactMap { item in
             guard let item = item as? [String: Any], let action = string(item["action"]) else {
                 return nil
             }

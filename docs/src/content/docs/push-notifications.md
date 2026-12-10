@@ -105,9 +105,15 @@ Pass the tapped action to the SDK:
 SegmentifyManager.sharedManager().handlePushClicked(payload, actionIdentifier: response.actionIdentifier)
 ```
 
-A tap on `action0` or `action1` of a `segmentify_` category is reported as a click with `params.actionId`. Any other tap, including a tap on the notification itself, is reported like `handlePushClicked(payload)`.
+A tap on `action0` or `action1` of a `segmentify_` category is reported as a click with `params.actionId`. A dismiss (`UNNotificationDismissActionIdentifier`) sends nothing. Any other tap, including a tap on the notification itself, is reported like `handlePushClicked(payload)`.
 
-`payload.actions[i]` holds the title and links of button `action{i}`. The tracked link of each button is in the `actionUrls` key of `userInfo`, a JSON array in the same order.
+Find the tapped button by its identifier, not by its position in `payload.actions`, since items without an `action` are left out. `payload.actionUrls` keeps the positions the push was sent with, so `actionUrls[0]` is the tracked link of `action0` and `actionUrls[1]` of `action1`:
+
+```swift
+let button = payload.actions.first { $0.action == response.actionIdentifier }
+let index = Int(response.actionIdentifier.dropFirst("action".count))
+let trackedUrl = index.flatMap { payload.actionUrls.indices.contains($0) ? payload.actionUrls[$0] : nil }
+```
 
 ## The payload
 
@@ -120,6 +126,7 @@ A tap on `action0` or `action1` of a `segmentify_` category is reported as a cli
 | `instanceId` | `String?` | ID of the push campaign. Needed to report views and clicks. |
 | `tag` | `String?` | Notification tag. |
 | `actions` | `[SegmentifyPushAction]` | Action buttons, each with `action`, `title`, `icon`, `redirectUrl`, `deeplink`. |
+| `actionUrls` | `[String]` | Tracked link of each button, in the order the push was sent. |
 | `category` | `String?` | `aps.category`: `segmentify_1` or `segmentify_2` for a button push. |
 | `providerType` | `ProviderType` | `.FIREBASE` or `.APNS`, detected from the message. |
 | `isV2` | `Bool` | Whether the message uses the current payload format. |

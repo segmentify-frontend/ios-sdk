@@ -17,7 +17,7 @@ Or add it to a `Package.swift`:
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/segmentify/ios-sdk", from: "1.7.0")
+    .package(url: "https://github.com/segmentify/ios-sdk", from: "1.8.0")
 ]
 ```
 
