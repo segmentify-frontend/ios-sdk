@@ -43,7 +43,8 @@ public class SegmentifyManager : NSObject {
     static let userUnsubscribeEventName = "USER_UNSUBSCRIBE"
     static let wishlistEventName = "WISHLIST"
     
-    static let customerInformationStep = "customer"
+    // commons CheckoutStepValue; "customer" made gandalf reject the whole call (SFY-29151).
+    static let customerInformationStep = "customer-info"
     static let viewBasketStep = "view-basket"
     static let paymentInformationStep = "payment-info"
     static let paymentPurchaseStep = "purchase"
@@ -105,11 +106,42 @@ public class SegmentifyManager : NSObject {
     private var currentRecModel = RecommendationModel()
     private var products : [ProductRecommendationModel] = []
     private static var segmentifySharedInstance: SegmentifyManager?
+    private var sessionWaiters: [SessionWaiter] = []
+    private var isRequestingSession = false
+    private let sessionLock = NSLock()
+    private typealias WaitingEvent = (
+        snapshot: EventSnapshot,
+        callback: ((_ recommendation: [RecommendationModel]) -> Void)?,
+        onFailure: ((SegmentifyError) -> Void)?
+    )
+    private var waitingEvents: [WaitingEvent] = []
+    /// The `onError` of the call being made on this thread; see `reportingErrors`.
+    /// Kept per thread so that calls made on different threads cannot take or
+    /// clear each other's handler.
+    private var pendingErrorHandler: ((SegmentifyError) -> Void)? {
+        get {
+            (Thread.current.threadDictionary[SegmentifyManager.pendingErrorHandlerKey] as? ErrorHandlerBox)?.handler
+        }
+        set {
+            if let handler = newValue {
+                Thread.current.threadDictionary[SegmentifyManager.pendingErrorHandlerKey] = ErrorHandlerBox(handler)
+            } else {
+                Thread.current.threadDictionary.removeObject(forKey: SegmentifyManager.pendingErrorHandlerKey)
+            }
+        }
+    }
+    private static let pendingErrorHandlerKey = "com.segmentify.sdk.pendingErrorHandler"
+    static let maxWaitingEvents = 50
     private var eventRequest = SegmentifyRegisterRequest()
     private static let setup = ConfigModel()
-    // log status variable. Default: true
-    static var logStatus: Bool = true
+    /// Whether the SDK writes log lines when the app has not called logStatus(isVisible:).
+    /// Off: requests and responses carry personal data (SFY-28782).
+    static let defaultLogStatus = false
+    static var logStatus: Bool = defaultLogStatus
     static var _sessionKeepSecond: Int = 86400
+    /// Waits between attempts to fetch the user id and session id.
+    static let defaultSessionRetryDelays: [TimeInterval] = [1, 3]
+    static var sessionRetryDelays: [TimeInterval] = defaultSessionRetryDelays
     // set log status
     public class func logStatus(isVisible: Bool) -> Bool{
         logStatus = isVisible
@@ -121,11 +153,9 @@ public class SegmentifyManager : NSObject {
         return sessionKeepSecond
     }
 
+    /// Same as `config`: updates the shared manager, which keeps its state.
     public class func setConfig(apiKey: String,dataCenterUrl : String, subDomain : String) {
-        SegmentifyManager.setup.apiKey = apiKey
-        SegmentifyManager.setup.dataCenterUrl = dataCenterUrl
-        SegmentifyManager.setup.subDomain = subDomain
-        segmentifySharedInstance = SegmentifyManager.init()
+        configure(apiKey: apiKey, dataCenterUrl: dataCenterUrl, subDomain: subDomain)
     }
     
     public class func setPushConfig(dataCenterUrlPush : String) {
@@ -140,10 +170,23 @@ public class SegmentifyManager : NSObject {
     }
     
     public class func config(appkey: String, dataCenterUrl: String, subDomain: String) {
-        SegmentifyManager.setup.apiKey = appkey
-        SegmentifyManager.setup.dataCenterUrl = dataCenterUrl
-        SegmentifyManager.setup.subDomain = subDomain
-        _ = sharedManager()
+        configure(apiKey: appkey, dataCenterUrl: dataCenterUrl, subDomain: subDomain)
+    }
+
+    /// The one place the configuration is set. A manager the app took before
+    /// configuring, or is still holding, is the one that gets it.
+    private class func configure(apiKey: String, dataCenterUrl: String, subDomain: String) {
+        setup.apiKey = apiKey
+        setup.dataCenterUrl = dataCenterUrl
+        setup.subDomain = subDomain
+        sharedManager().applyConfiguration()
+    }
+
+    /// Copies the configuration into the request every event starts from.
+    private func applyConfiguration() {
+        eventRequest.apiKey = SegmentifyManager.setup.apiKey ?? ""
+        eventRequest.subdomain = SegmentifyManager.setup.subDomain ?? ""
+        eventRequest.dataCenterUrl = SegmentifyManager.setup.dataCenterUrl ?? ""
     }
     
     var debugMode = false {
@@ -155,34 +198,17 @@ public class SegmentifyManager : NSObject {
     override init() {
         super.init()
         self.eventRequest = SegmentifyRegisterRequest()
+        SegmentifyIdentity.migrateIfNeeded()
+        // Taken before config: config fills this in later; events sent
+        // meanwhile fail with SegmentifyNetworkError.notConfigured.
+        applyConfiguration()
 
-        let appkey = SegmentifyManager.setup.apiKey
-        guard appkey != nil else {
-            print("Error - you must fill appKey before accessing SegmentifyManager.shared")
-            return
-        }
-        eventRequest.apiKey = appkey!
-        
-        let subDomain = SegmentifyManager.setup.subDomain
-        guard subDomain != nil else {
-            print("Error - you must fill subdomain before accessing SegmentifyManager.shared")
-            return
-        }
-        eventRequest.subdomain = subDomain!
-        
-        let dataCenterUrl = SegmentifyManager.setup.dataCenterUrl
-        guard dataCenterUrl != nil else {
-            print("Error - you must fill dataCenterUrl before accessing SegmentifyManager.shared")
-            return
-        }
-        eventRequest.dataCenterUrl = dataCenterUrl!
-        
         eventRequest.sdkVersion = SegmentifyManager.sdkVersion
         eventRequest.token = SegmentifyTools.retrieveUserDefaults(userKey: SegmentifyManager.tokenKey) as? String
         
-        if let lastRegister = SegmentifyTools.retrieveUserDefaults(userKey: SegmentifyManager.registerKey) {
-            let lastRequest = SegmentifyRegisterRequest.init(withJsonString: lastRegister as! String)
-            eventRequest.extra = (lastRequest?.extra)!
+        if let lastRegister = SegmentifyTools.retrieveUserDefaults(userKey: SegmentifyManager.registerKey) as? String,
+           let extra = SegmentifyRegisterRequest(withJsonString: lastRegister)?.extra {
+            eventRequest.extra = extra
         }
         self.currentKey = "RECOMMENDATION_SOURCE_STATIC_ITEMS"
 
@@ -218,14 +244,14 @@ public class SegmentifyManager : NSObject {
         }
     
     @objc private func applicationDidBecomeActive() {
-            print("applicationDidBecomeActive")
+            SegmentifyLog.log("applicationDidBecomeActive")
             self.getUserIdAndSessionIdRequest {
-                print("received user id and session id")
+                SegmentifyLog.log("received user id and session id")
             }
         }
 
         @objc private func applicationDidBecomeDeactive() {
-            print("applicationDidBecomeDeactive")
+            SegmentifyLog.log("applicationDidBecomeDeactive")
             self.eventRequest.sessionID = nil
         }
     
@@ -237,11 +263,8 @@ public class SegmentifyManager : NSObject {
             
         }
         
-        if self.eventRequest.sessionID == nil {
-            self.getUserIdAndSessionIdRequest( success: { () -> Void in
-                self.sendEvent(callback: { (response: [RecommendationModel]) in
-                })
-            })
+        if !self.hasActiveSession() {
+            self.sendWhenSessionIsReady(EventSnapshot(of: eventRequest), callback: nil)
         } else {
             self.sendEvent(callback: { (response: [RecommendationModel]) in
             })
@@ -249,14 +272,11 @@ public class SegmentifyManager : NSObject {
     }
     
     func setIDAndSendEventWithCallback(callback: @escaping (_ recommendation: [RecommendationModel]) -> Void) {
-        if self.eventRequest.sessionID == nil {
-            self.getUserIdAndSessionIdRequest( success: { () -> Void in
-                self.sendEvent(callback: { (response: [RecommendationModel]) in
-                    callback(response)
-                })
-            })
+        let onFailure = takeErrorHandler()
+        if !self.hasActiveSession() {
+            self.sendWhenSessionIsReady(EventSnapshot(of: eventRequest), callback: callback, onFailure: onFailure)
         } else {
-            self.sendEvent(callback: { (response: [RecommendationModel]) in
+            self.sendEvent(onFailure: thenClearData(onFailure), callback: { (response: [RecommendationModel]) in
                 callback(response)
                 self.clearData()
                 
@@ -264,17 +284,22 @@ public class SegmentifyManager : NSObject {
         }
     }
     
-    func sendSearchEvent(callback: @escaping (_ recommendation: SearchModel) -> Void) {
-        SegmentifyConnectionManager.sharedInstance.request(requestModel: eventRequest, success: {(response: [String:AnyObject]) in
-            
+    /// Sends `snapshot` when given, otherwise the shared request as it is right now.
+    /// Every call answers with a result object of its own.
+    func sendSearchEvent(snapshot: EventSnapshot? = nil, onFailure: ((SegmentifyError) -> Void)? = nil, callback: @escaping (_ recommendation: SearchModel) -> Void) {
+        dispatchEvent(snapshot: snapshot, success: {(response: [String:AnyObject]) in
+            // The parsing helpers fill `searchResponse`; start from an empty one so
+            // that nothing of an earlier search is left in this result.
+            self.searchResponse = SearchModel()
+
             guard let searches = response["search"] as? [[Dictionary<AnyHashable,Any>]] else {
-                print("error : \(response["statusCode"]! as Any)")
+                self.logResponseProblem("no search response, statusCode: \(String(describing: response["statusCode"]))")
                 callback(self.searchResponse)
                 return
             }
             
             if(searches.isEmpty){
-                print("error : search response is not valid or empty")
+                SegmentifyLog.log("error : search response is not valid or empty")
                 callback(self.searchResponse)
                 return
             }
@@ -336,15 +361,22 @@ public class SegmentifyManager : NSObject {
             callback(self.searchResponse)
             
         }, failure: {(error: Error) in
-            if (self.debugMode) {
-                print("Request failed : \(error)")
+            SegmentifyLog.log("Request failed: \(error)")
+            if let onFailure = onFailure {
+                onFailure(SegmentifyError.from(error))
+            } else {
+                callback(SegmentifyManager.failedSearchResult())
             }
-            let errorRecModel = SearchModel()
-            errorRecModel.errorString = "error"
-            callback(self.searchResponse)
         })
     }
     
+    /// What a search answers with when it could not be completed.
+    private static func failedSearchResult() -> SearchModel {
+        let result = SearchModel()
+        result.errorString = "error"
+        return result
+    }
+
     private static func createEmptyFacetedResponse() -> FacetedResponseModel {
         FacetedResponseModel(
             facets: nil,
@@ -393,8 +425,9 @@ public class SegmentifyManager : NSObject {
         }
     }
 
-    func sendSearchFacetedEvent(callback: @escaping (_ recommendation: FacetedResponseModel) -> Void) {
-        SegmentifyConnectionManager.sharedInstance.request(requestModel: eventRequest, success: {(response: [String:AnyObject]) in
+    /// Sends `snapshot` when given, otherwise the shared request as it is right now.
+    func sendSearchFacetedEvent(snapshot: EventSnapshot? = nil, onFailure: ((SegmentifyError) -> Void)? = nil, callback: @escaping (_ recommendation: FacetedResponseModel) -> Void) {
+        dispatchEvent(snapshot: snapshot, success: {(response: [String:AnyObject]) in
             if let decoded = self.parseFacetedSearchResponse(response) {
                 self.facetedResponse = decoded
                 self.deliverFacetedSearchCallback(callback, response: decoded)
@@ -402,78 +435,87 @@ public class SegmentifyManager : NSObject {
             }
 
             if let statusCode = response["statusCode"] {
-                print("error : \(statusCode)")
+                SegmentifyLog.log("error : \(statusCode)")
             } else {
-                print("error : search response is not valid or empty")
+                SegmentifyLog.log("error : search response is not valid or empty")
             }
             self.deliverFacetedSearchCallback(callback, response: self.makeEmptyFacetedResponse())
 
         }, failure: {(error: Error) in
-            if self.debugMode {
-                print("Request failed : \(error)")
+            SegmentifyLog.log("Request failed: \(error)")
+            if let onFailure = onFailure {
+                onFailure(SegmentifyError.from(error))
+                return
             }
             self.deliverFacetedSearchCallback(callback, response: self.makeEmptyFacetedResponse())
         })
     }
     
-    func sendEvent(callback: @escaping (_ recommendation: [RecommendationModel]) -> Void) {
-        SegmentifyConnectionManager.sharedInstance.request(requestModel: eventRequest, success: {(response: [String:AnyObject]) in
+    /// Sends `snapshot` when given, otherwise the shared request as it is right now.
+    private func dispatchEvent(
+        snapshot: EventSnapshot?,
+        success: @escaping (_ response: [String:AnyObject]) -> Void,
+        failure: @escaping (_ error: Error) -> Void
+    ) {
+        SessionWindow.extend(keepSeconds: SegmentifyManager._sessionKeepSecond)
+        if let snapshot = snapshot {
+            SegmentifyConnectionManager.sharedInstance.request(requestModel: snapshot, success: success, failure: failure)
+        } else {
+            SegmentifyConnectionManager.sharedInstance.request(requestModel: eventRequest, success: success, failure: failure)
+        }
+    }
+
+    /// A failure goes to `onFailure` when there is one, otherwise `callback`
+    /// answers with an empty result.
+    func sendEvent(snapshot: EventSnapshot? = nil, onFailure: ((SegmentifyError) -> Void)? = nil, callback: @escaping (_ recommendation: [RecommendationModel]) -> Void) {
+        dispatchEvent(snapshot: snapshot, success: {(response: [String:AnyObject]) in
             
-            guard let responses = response["responses"] as? [[Dictionary<AnyHashable,Any>]] else {
-                print("error : \(response["statusCode"]! as Any)")
-                return
-            }
             self.recommendations.removeAll()
-            
-            if(responses.isEmpty){
-                print("error : response is not valid or empty")
+
+            // Whatever the body looks like, the host app hears back exactly once.
+            guard let responses = response["responses"] as? [[Dictionary<AnyHashable,Any>]], !responses.isEmpty else {
+                self.logResponseProblem("no recommendation responses, statusCode: \(String(describing: response["statusCode"]))")
+                callback(self.recommendations)
                 return
             }
-            else{
+            do {
+                // An item that is not a well-formed product recommendation is
+                // skipped; it must not discard the items after it.
                 for (_, obj) in responses[0].enumerated() {
                     self.minusIndex = Int()
                     guard let params = obj["params"] as? Dictionary<AnyHashable, Any> else {
-                        return
+                        continue
                     }
                     self.params = params
                     
                     self.type = obj["type"] as? String
                     
                     guard self.type == "recommendProducts"  else {
-                        print("type is not valid")
-                        return
+                        self.logResponseProblem("skipping response item of type \(self.type ?? "nil")")
+                        continue
                     }
                     
                     guard let dynamicItems = self.params!["dynamicItems"] as? String else {
-                        print("params['dynamicItems'] is not valid")
-                        return
+                        self.logResponseProblem("params['dynamicItems'] or params['staticItems'] is not valid")
+                        continue
                     }
                     
                     guard let dynamicDic = SegmentifyTools.convertStringToDictionary(text: dynamicItems) else {
-                        print("cannot converted string to json")
-                        return
+                        self.logResponseProblem("cannot convert string to json")
+                        continue
                     }
                     
                     guard let recommendedProducts = self.params!["recommendedProducts"] as? Dictionary<AnyHashable, Any> else {
-                        print("params['recommendedProducts'] is not valid")
-                        return
+                        self.logResponseProblem("params['recommendedProducts'] is not valid")
+                        continue
                     }
                     self.recommendationArray = recommendedProducts
                     
-                    guard let notificationTitle = self.params!["notificationTitle"] as? String else {
-                        print("params['notificationTitle'] is not valid")
-                        return
-                    }
-                    
-                    guard let staticItems = self.params!["staticItems"] as? String else {
-                        print("params['dynamicItems'] is not valid")
-                        return
-                    }
-                    
-                    guard let staticItemsDic = SegmentifyTools.convertStringToDictionary(text: staticItems) else {
-                        print("cannot converted string to json")
-                        return
-                    }
+                    // A recommendation can do without a title and without static
+                    // items; leaving one out must not drop its products.
+                    let notificationTitle = self.params!["notificationTitle"] as? String ?? ""
+                    let staticItemsDic = (self.params!["staticItems"] as? String)
+                        .flatMap { SegmentifyTools.convertStringToDictionary(text: $0) } ?? []
 
                     var insId : String = String()
                     var interId : String = String()
@@ -493,29 +535,28 @@ public class SegmentifyManager : NSObject {
                     for object in dynamicDic {
                         let dynObj = DynamicItemsModel()
                         var key = String()
-                        if let recoomendationSource = object["recommendationSource"] {
-                            self.recommendationSourceKeys.append(recoomendationSource as! String)
-                            dynObj.recommendationSource = recoomendationSource as? String
-                            key = "\(object["recommendationSource"]!)"
-                        }
-                        
-                        if let itemCount = object["itemCount"] {
-                            self.itemCounts.append(itemCount as! String)
-                            dynObj.itemCount = Int(itemCount as! String)
+                        if let recommendationSource = object["recommendationSource"] as? String {
+                            self.recommendationSourceKeys.append(recommendationSource)
+                            dynObj.recommendationSource = recommendationSource
+                            key = recommendationSource
                         }
 
-                        let timeFrameKey = object["timeFrame"]
-                        
-                        if timeFrameKey != nil {
-                            self.timeFrameKeys.append(timeFrameKey as! String)
-                            dynObj.timeFrame = timeFrameKey as? String
-                            key = key + "|\(object["timeFrame"]!)"
-                            let scoreKey = object["score"]
-                            //Score key
-                            if scoreKey != nil {
-                                self.scoreKeys.append(scoreKey as! String)
-                                dynObj.score = scoreKey as? String
-                                key = key + "|\(object["score"]!)"
+                        // The backend sends the count as a string; accept a number too.
+                        let itemCount = (object["itemCount"] as? String).flatMap { Int($0) }
+                            ?? (object["itemCount"] as? NSNumber)?.intValue
+                        if let itemCount = itemCount {
+                            self.itemCounts.append(String(itemCount))
+                            dynObj.itemCount = itemCount
+                        }
+
+                        if let timeFrame = object["timeFrame"] as? String {
+                            self.timeFrameKeys.append(timeFrame)
+                            dynObj.timeFrame = timeFrame
+                            key = key + "|\(timeFrame)"
+                            if let score = object["score"] as? String {
+                                self.scoreKeys.append(score)
+                                dynObj.score = score
+                                key = key + "|\(score)"
                             }
                         }
                         //let key = "\(object["recommendationSource"]!)|\(object["timeFrame"]!)"
@@ -534,15 +575,21 @@ public class SegmentifyManager : NSObject {
             }
             callback(self.recommendations)
         }, failure: {(error: Error) in
-            if (self.debugMode) {
-                print("Request failed : \(error)")
+            SegmentifyLog.log("Request failed: \(error)")
+            // Never hand back what an earlier response left in the shared array.
+            self.recommendations.removeAll()
+            if let onFailure = onFailure {
+                onFailure(SegmentifyError.from(error))
+            } else {
+                callback([])
             }
-            let errorRecModel = RecommendationModel()
-            errorRecModel.errorString = "error"
-            callback(self.recommendations)
         })
     }
     
+    private func logResponseProblem(_ message: String) {
+        SegmentifyLog.log(message)
+    }
+
     private func clearData() {
         self.params?.removeAll()
         self.paramsArr?.removeAll()
@@ -573,7 +620,7 @@ public class SegmentifyManager : NSObject {
             for dynObj in dynamicItemsArray {
                 if let products = recommendedProducts[self.currentKey!] as? [[AnyHashable:Any]] {
                     if products.count > 0 {
-                        self.createRecomendation(title: notificationTitle, itemCount: dynObj.itemCount!, products: products,interactionId: interactionId,impressionId: impressionId)
+                        self.createRecomendation(title: notificationTitle, itemCount: dynObj.itemCount ?? products.count, products: products,interactionId: interactionId,impressionId: impressionId)
                         self.staticItemsArrayCount = (self.currentRecModel.products?.count)!
                     }
                 }
@@ -594,12 +641,12 @@ public class SegmentifyManager : NSObject {
                 if let products = recommendedProducts[dynObj.key!] as? [[AnyHashable:Any]] {
                     if products.count > 0 {
                         
-                        self.createRecomendation(title: notificationTitle, itemCount: dynObj.itemCount!, products: products,interactionId: interactionId,impressionId: impressionId)
+                        self.createRecomendation(title: notificationTitle, itemCount: dynObj.itemCount ?? products.count, products: products,interactionId: interactionId,impressionId: impressionId)
                         var counter = 0
                         for product in currentRecModel.products!{
                             if newProdArray.contains(where: {$0.productId==product.productId}){ }
                             else {
-                                if counter < dynObj.itemCount! {
+                                if counter < dynObj.itemCount ?? products.count {
                                     if( dynObj.recommendationSource == "RECOMMENDATION_SOURCE_LAST_VISITED" ||
                                         !checkIfItemRecommendedBefore(item: product)) {
                                         newProdArray.append(product)
@@ -754,28 +801,23 @@ public class SegmentifyManager : NSObject {
         let campaign = SearchCampaignModel()
         
         if let searchAssetTexts = campaignParam["stringSearchAssetTextMap"] {
-            guard let assetTexts = searchAssetTexts as? [String:AnyObject] else {
-                print(searchAssetTexts.self)
-                return
-            }
             var textMap = [String:SearchAssetTextModel]()
-            for (key, val) in assetTexts {
+            for (key, val) in (searchAssetTexts as? [String:AnyObject]) ?? [:] {
                 guard let assets = val as? Dictionary<AnyHashable,Any> else {
-                    print(val.self)
-                    return
+                    continue
                 }
                 let assetTexts = SearchAssetTextModel()
                 
-                if let popularProductsText = assets["popularProductsText"] {
-                    assetTexts.popularProductsText = popularProductsText as! String
+                if let popularProductsText = assets["popularProductsText"] as? String {
+                    assetTexts.popularProductsText = popularProductsText
                 }
-                if let mobileCancelText = assets["mobileCancelText"] {
-                    assetTexts.mobileCancelText = mobileCancelText as! String
+                if let mobileCancelText = assets["mobileCancelText"] as? String {
+                    assetTexts.mobileCancelText = mobileCancelText
                 }
-                if let notFoundText = assets["notFoundText"] {
-                    assetTexts.notFoundText = notFoundText as! String
+                if let notFoundText = assets["notFoundText"] as? String {
+                    assetTexts.notFoundText = notFoundText
                 }
-                textMap[key as String] = assetTexts as SearchAssetTextModel;
+                textMap[key] = assetTexts
             }
             campaign.stringSearchAssetTextMap = textMap
             
@@ -808,143 +850,139 @@ public class SegmentifyManager : NSObject {
     }
     
     private func createSearchProducts(products:[[AnyHashable:Any]]) {
-        self.searcResponseProductsArray.removeAll()
-        for (_, obj) in products.enumerated() {
-            let proObj = ProductRecommendationModel()
-            
-            if let noUpdate = obj["noUpdate"] {
-                proObj.noUpdate = noUpdate as? Bool
-            }
-            if let currency = obj["currency"] {
-                proObj.currency = currency as? String
-            }
-            if let language = obj["language"] {
-                proObj.language = language as? String
-            }
-            if let oldPriceText = obj["oldPriceText"] {
-                proObj.oldPriceText = oldPriceText as? String
-            }
-            if let priceText = obj["priceText"] {
-                proObj.priceText = priceText as? String
-            }
-            if let labels = obj["labels"] {
-                proObj.labels = labels as? [String]
-            }
-            if let sizes = obj["sizes"] {
-                proObj.sizes = sizes as? [String]
-            }
-            if let colors = obj["colors"] {
-                proObj.colors = colors as? [String]
-            }
-            if let gender = obj["gender"] {
-                proObj.gender = gender as? String
-            }
-            if let categories = obj["categories"] {
-                proObj.categories = categories as? [String]
-            }
-            if let category = obj["category"] {
-                proObj.category = category as? [String]
-            }
-            if let imageXL = obj["imageXL"] {
-                proObj.imageXL = imageXL as? String
-            }
-            if let imageL = obj["imageL"] {
-                proObj.imageL = imageL as? String
-            }
-            if let imageM = obj["imageM"] {
-                proObj.imageM = imageM as? String
-            }
-            if let imageS = obj["imageS"] {
-                proObj.imageS = imageS as? String
-            }
-            if let imageXS = obj["imageXS"] {
-                proObj.imageXS = imageXS as? String
-            }
-            if let mUrl = obj["mUrl"] {
-                proObj.mUrl = mUrl as? String
-            }
-            if let url = obj["url"] {
-                proObj.url = url as? String
-            }
-            if let brand = obj["brand"] {
-                proObj.brand = brand as? String
-            }
-            if let name = obj["name"] {
-                proObj.name = name as? String
-            }
-            if let productId = obj["productId"] {
-                proObj.productId = productId as? String
-            }
-            if let image = obj["image"] {
-                proObj.image = image as? String
-            }
-            if let inStock = obj["inStock"] {
-                proObj.inStock = inStock as? Bool
-            }
-            if let price = obj["price"] {
-                proObj.price = price as? NSNumber
-            }
-            if let oldPrice = obj["oldPrice"] {
-                proObj.oldPrice = oldPrice as? NSNumber
-            }
-            if let params = obj["params"]{
-                proObj.params = params as? [String:AnyObject]
-            }
-            self.searcResponseProductsArray.append(proObj)
-        }
+        self.searcResponseProductsArray = products.map { self.makeSearchProduct(from: $0) }
         self.searchResponse.products = self.searcResponseProductsArray
     }
-    
+
+    private func makeSearchProduct(from obj: [AnyHashable:Any]) -> ProductRecommendationModel {
+        let proObj = ProductRecommendationModel()
+        
+        if let noUpdate = obj["noUpdate"] {
+            proObj.noUpdate = noUpdate as? Bool
+        }
+        if let currency = obj["currency"] {
+            proObj.currency = currency as? String
+        }
+        if let language = obj["language"] {
+            proObj.language = language as? String
+        }
+        if let oldPriceText = obj["oldPriceText"] {
+            proObj.oldPriceText = oldPriceText as? String
+        }
+        if let priceText = obj["priceText"] {
+            proObj.priceText = priceText as? String
+        }
+        if let labels = obj["labels"] {
+            proObj.labels = labels as? [String]
+        }
+        if let sizes = obj["sizes"] {
+            proObj.sizes = sizes as? [String]
+        }
+        if let colors = obj["colors"] {
+            proObj.colors = colors as? [String]
+        }
+        if let gender = obj["gender"] {
+            proObj.gender = gender as? String
+        }
+        if let categories = obj["categories"] {
+            proObj.categories = categories as? [String]
+        }
+        if let category = obj["category"] {
+            proObj.category = category as? [String]
+        }
+        if let imageXL = obj["imageXL"] {
+            proObj.imageXL = imageXL as? String
+        }
+        if let imageL = obj["imageL"] {
+            proObj.imageL = imageL as? String
+        }
+        if let imageM = obj["imageM"] {
+            proObj.imageM = imageM as? String
+        }
+        if let imageS = obj["imageS"] {
+            proObj.imageS = imageS as? String
+        }
+        if let imageXS = obj["imageXS"] {
+            proObj.imageXS = imageXS as? String
+        }
+        if let mUrl = obj["mUrl"] {
+            proObj.mUrl = mUrl as? String
+        }
+        if let url = obj["url"] {
+            proObj.url = url as? String
+        }
+        if let brand = obj["brand"] {
+            proObj.brand = brand as? String
+        }
+        if let name = obj["name"] {
+            proObj.name = name as? String
+        }
+        if let productId = obj["productId"] {
+            proObj.productId = productId as? String
+        }
+        if let image = obj["image"] {
+            proObj.image = image as? String
+        }
+        if let inStock = obj["inStock"] {
+            proObj.inStock = inStock as? Bool
+        }
+        if let price = obj["price"] {
+            proObj.price = price as? NSNumber
+        }
+        if let oldPrice = obj["oldPrice"] {
+            proObj.oldPrice = oldPrice as? NSNumber
+        }
+        if let params = obj["params"]{
+            proObj.params = params as? [String:AnyObject]
+        }
+        return proObj
+    }
+
+    /// Maps `{ "group name": [product, ...] }`. Entries whose value is not a list of
+    /// product objects are skipped.
+    private func makeProductGroups(from groups: Dictionary<AnyHashable, Any>) -> [String:[ProductRecommendationModel]] {
+        var result = [String:[ProductRecommendationModel]]()
+        for (key, val) in groups {
+            guard let name = key as? String, let products = val as? [[AnyHashable:Any]] else {
+                continue
+            }
+            result[name] = products.map { self.makeSearchProduct(from: $0) }
+        }
+        return result
+    }
+
+    /// Maps `{ "name": "value" }`. Entries whose value is not a string are skipped.
+    private func makeStringMap(from values: Dictionary<AnyHashable, Any>) -> [String:String] {
+        var result = [String:String]()
+        for (key, val) in values {
+            guard let name = key as? String, let value = val as? String else {
+                continue
+            }
+            result[name] = value
+        }
+        return result
+    }
+
     private func createCategoryProducts(categoryProducts: Dictionary<AnyHashable, Any>){
-        self.searchResponse.categoryProducts.removeAll()
-        var _categoryProducts = [String:[ProductRecommendationModel]]()
-        
-        for(key, val) in categoryProducts {
-            _categoryProducts.updateValue(val as! [ProductRecommendationModel], forKey: key as! String)
-        }
-        self.searchResponse.categoryProducts = _categoryProducts
+        self.searchResponse.categoryProducts = makeProductGroups(from: categoryProducts)
     }
-    
+
     private func createBrandProducts(brandProducts: Dictionary<AnyHashable, Any>){
-        self.searchResponse.brandProducts.removeAll()
-        var _brandProducts = [String:[ProductRecommendationModel]]()
-        
-        for(key, val) in brandProducts {
-            _brandProducts.updateValue(val as! [ProductRecommendationModel], forKey: key as! String)
-        }
-        self.searchResponse.brandProducts = _brandProducts
+        self.searchResponse.brandProducts = makeProductGroups(from: brandProducts)
     }
-    
+
     private func createKeywordProducts(keywordProducts: Dictionary<AnyHashable, Any>){
-        self.searchResponse.keywords.removeAll()
-        var _keywordProducts = [String:[ProductRecommendationModel]]()
-        
-        for(key, val) in keywordProducts {
-            _keywordProducts.updateValue(val as! [ProductRecommendationModel], forKey: key as! String)
-        }
-        self.searchResponse.keywords = _keywordProducts
+        self.searchResponse.keywords = makeProductGroups(from: keywordProducts)
     }
-    
+
     private func createSearchCategories(categories: Dictionary<AnyHashable, Any>){
-        self.searchResponse.categories.removeAll()
-        var _categories = [String:String]()
-        
-        for(key, val) in categories {
-            _categories.updateValue(val as! String, forKey: key as! String)
-        }
-        self.searchResponse.categories = _categories
+        self.searchResponse.categories = makeStringMap(from: categories)
     }
-    
+
     private func createSearchBrands(brands: Dictionary<AnyHashable, Any>){
-        self.searchResponse.brands.removeAll()
-        var _brands = [String:String]()
-        
-        for(key, val) in brands {
-            _brands.updateValue(val as! String, forKey: key as! String)
-        }
-        self.searchResponse.brands = _brands
+        self.searchResponse.brands = makeStringMap(from: brands)
     }
-    
+
     private func createLastSearches(lastSearches: [String]){
         self.searchResponse.lastSearches.removeAll()
         var _lastSearches = [String]()
@@ -964,40 +1002,74 @@ public class SegmentifyManager : NSObject {
 
     open func sendNotification(segmentifyObject : NotificationModel) {
         
-        if (segmentifyObject.userId == nil) {
-            self.getUserIdAndSessionIdRequest( success: { () -> Void in
-                segmentifyObject.userId = UserDefaults.standard.object(forKey: "UserSentUserId") as? String
-            })
-        }
-        
         if(segmentifyObject.type == NotificationType.PERMISSION_INFO){
             
             let deviceToken = segmentifyObject.deviceToken
             guard  deviceToken != nil else {
-                print("Error - you must fill deviceToken before accessing sendNotification event")
+                SegmentifyLog.log("Error - you must fill deviceToken before accessing sendNotification event")
                 return
             }
             
         }
         if(SegmentifyManager.setup.dataCenterUrlPush == nil || SegmentifyManager.setup.dataCenterUrlPush == ""){
-            print("Error - you must set dataCenterUrlPush in setConfig before accessing sendNotification event")
+            SegmentifyLog.log("Error - you must set dataCenterUrlPush in setConfig before accessing sendNotification event")
+            return
+        }
+        guard pushRequest(path: "/native/subscription/push") != nil else {
             return
         }
 
-        let encodedData = SegmentifyManager.subscriptionBody(for: segmentifyObject)
-        let dataCenter  = SegmentifyManager.setup.dataCenterUrlPush
-        let url = URL(string: dataCenter! + "/native/subscription/push?apiKey=" + SegmentifyManager.setup.apiKey!)!
-        var request = URLRequest(url: url)
-        request.httpMethod = "POST"
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.httpBody = encodedData
-        
-        let task = URLSession.shared.dataTask(with: request) { data, response, error in
-            guard let _ = data, error == nil else {
-                print(error?.localizedDescription ?? "No data")
+        // On first launch there is no user id yet: the subscription waits for the
+        // key request so that it carries one (SFY-28780). If no id can be
+        // obtained it is sent without one, as before.
+        //
+        // What is sent is read from the app's object now: the object is not
+        // written to, and what the app does with it while the request waits
+        // does not change the subscription (SFY-28804).
+        guard var subscription = SegmentifyManager.pushPayload(of: segmentifyObject) else {
+            SegmentifyLog.log("Error - the notification could not be written as JSON")
+            return
+        }
+        subscription["sdkVersion"] = SegmentifyManager.registrationSdkVersion(for: segmentifyObject.type)
+        if subscription["userId"] == nil {
+            if let stored = UserDefaults.standard.string(forKey: "SEGMENTIFY_USER_ID") {
+                subscription["userId"] = stored
+            } else {
+                let waiting = subscription
+                let sendWithStoredUserId = {
+                    var ready = waiting
+                    if let stored = UserDefaults.standard.string(forKey: "SEGMENTIFY_USER_ID") {
+                        ready["userId"] = stored
+                    }
+                    self.postSubscription(ready)
+                }
+                getUserIdAndSessionIdRequest(success: sendWithStoredUserId, failure: sendWithStoredUserId)
                 return
             }
         }
+        postSubscription(subscription)
+    }
+
+    /// The JSON a notification is sent as, read from the app's object once.
+    static func pushPayload(of notification: NotificationModel) -> [String: Any]? {
+        guard let data = try? JSONEncoder().encode(notification) else {
+            return nil
+        }
+        return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+    }
+
+    private func postSubscription(_ subscription: [String: Any]) {
+        guard var request = pushRequest(path: "/native/subscription/push") else {
+            return
+        }
+        request.httpBody = try? JSONSerialization.data(withJSONObject: subscription, options: [])
+        
+        let task = URLSession.shared.dataTask(with: request, completionHandler: SegmentifyRequestObservation.observing(request) { data, response, error in
+            guard let _ = data, error == nil else {
+                SegmentifyLog.log(error?.localizedDescription ?? "No data")
+                return
+            }
+        })
         task.resume()
     }
 
@@ -1006,14 +1078,14 @@ public class SegmentifyManager : NSObject {
         segmentifyObject.dropBlankReferenceIds()
         
         if(SegmentifyManager.setup.dataCenterUrlPush == nil || SegmentifyManager.setup.dataCenterUrlPush == ""){
-            print("Error - you must set dataCenterUrlPush in setConfig before accessing sendNotificationInteraction event")
+            SegmentifyLog.log("Error - you must set dataCenterUrlPush in setConfig before accessing sendNotificationInteraction event")
             return
         }
         
         if( segmentifyObject.type == NotificationType.VIEW){
             let instanceId = segmentifyObject.instanceId
             guard instanceId != nil  else {
-                print("Error - you must fill instanceId or deviceToken before accessing sendNotification view event")
+                SegmentifyLog.log("Error - you must fill instanceId or deviceToken before accessing sendNotification view event")
                 return
             }
         }
@@ -1022,7 +1094,7 @@ public class SegmentifyManager : NSObject {
             let instanceId = segmentifyObject.instanceId
             
             guard instanceId != nil  else {
-                print("Error - you must fill instanceId or deviceToken before accessing sendNotification click event")
+                SegmentifyLog.log("Error - you must fill instanceId or deviceToken before accessing sendNotification click event")
                 return
             }
             
@@ -1036,21 +1108,34 @@ public class SegmentifyManager : NSObject {
             sendPushClick(segmentifyObject: model)
         }
 
-        let encodedData = try? JSONEncoder().encode(segmentifyObject)
-        let dataCenter  = SegmentifyManager.setup.dataCenterUrlPush
-        let url = URL(string: dataCenter!  + "/native/interaction/notification?apiKey=" + SegmentifyManager.setup.apiKey!)!
+        guard var request = pushRequest(path: "/native/interaction/notification") else {
+            return
+        }
+        request.httpBody = try? JSONEncoder().encode(segmentifyObject)
+
+        let task = URLSession.shared.dataTask(with: request, completionHandler: SegmentifyRequestObservation.observing(request) { data, response, error in
+            guard let _ = data, error == nil else {
+                SegmentifyLog.log(error?.localizedDescription ?? "No data")
+                return
+            }
+        })
+        task.resume()
+    }
+
+    /// A POST to the push endpoint `path`, or nil when the SDK is not configured
+    /// for push yet. A push can be handled before the app configures the SDK.
+    private func pushRequest(path: String) -> URLRequest? {
+        guard let dataCenter = SegmentifyManager.setup.dataCenterUrlPush, !dataCenter.isEmpty,
+              let apiKey = SegmentifyManager.setup.apiKey, !apiKey.isEmpty,
+              let url = URL(string: dataCenter + path + "?apiKey=" + apiKey) else {
+            SegmentifyLog.log("Error - SegmentifyManager.config and setPushConfig must be called before sending push events")
+            return nil
+        }
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.httpBody = encodedData
-
-        let task = URLSession.shared.dataTask(with: request) { data, response, error in
-            guard let _ = data, error == nil else {
-                print(error?.localizedDescription ?? "No data")
-                return
-            }
-        }
-        task.resume()
+        SegmentifyUserAgent.apply(to: &request)
+        return request
     }
 
     open func handlePushReceived(_ payload: SegmentifyPushPayload) {
@@ -1063,7 +1148,7 @@ public class SegmentifyManager : NSObject {
 
     private func sendPushInteraction(payload: SegmentifyPushPayload, type: NotificationType) {
         guard let model = SegmentifyManager.pushInteractionModel(payload: payload, type: type) else {
-            print("Error - push payload has no instanceId, push \(type.rawValue) event is not sent")
+            SegmentifyLog.log("Error - push payload has no instanceId, push \(type.rawValue) event is not sent")
             return
         }
         sendNotificationInteraction(segmentifyObject: model)
@@ -1187,22 +1272,35 @@ public class SegmentifyManager : NSObject {
 
     //EVENTS
     //Register Event
+    /// Starts an event on the shared request: everything that belongs to one
+    /// event is cleared first, so each event sends what its own call sets and
+    /// nothing of the events before it (SFY-28804). See `resetEventFields`
+    /// for what stays.
+    private func beginEvent(_ name: String) {
+        eventRequest.resetEventFields()
+        eventRequest.eventName = name
+    }
+
+    private func beginUserEvent() {
+        beginEvent(SegmentifyManager.userOperationEventName)
+    }
+
     open func sendUserRegister(segmentifyObject: UserModel) {
         
-        eventRequest.eventName = SegmentifyManager.userOperationEventName
+        beginUserEvent()
         eventRequest.userOperationStep = SegmentifyManager.registerStep
+        eventRequest.birthdate = segmentifyObject.birthdate
         
         
         let email = segmentifyObject.email
         let username = segmentifyObject.externalId
         
         guard email != nil || username != nil else {
-            print("Error - you must fill userId or email before accessing sendUserLogout event")
+            SegmentifyLog.log("Error - you must fill userId or email before accessing sendUserLogout event")
             return
         }
         
-        UserDefaults.standard.set(email, forKey: "SEGMENTIFY_EMAIL")
-        UserDefaults.standard.set(username, forKey: "SEGMENTIFY_USERNAME")
+        SegmentifyIdentity.store(email: email, username: username)
 
         eventRequest.instanceId = nil
         
@@ -1221,6 +1319,18 @@ public class SegmentifyManager : NSObject {
         if segmentifyObject.currency != nil {
             eventRequest.currency = segmentifyObject.currency
         }
+
+        // The same fields as sendUserUpdate(segmentifyObject:). Without them
+        // the event carried no user, or the one of the event before (SFY-29442).
+        eventRequest.externalId = username
+        eventRequest.email = email
+        eventRequest.fullName = segmentifyObject.fullName
+        eventRequest.mobilePhone = segmentifyObject.mobilePhone
+        eventRequest.gender = segmentifyObject.gender
+        eventRequest.age = segmentifyObject.age
+        eventRequest.memberSince = segmentifyObject.memberSince
+        eventRequest.location = segmentifyObject.location
+        eventRequest.segments = segmentifyObject.segments
 
         setIDAndSendEvent()
     }
@@ -1285,19 +1395,18 @@ public class SegmentifyManager : NSObject {
     //Login Event
     open func sendUserLogin(segmentifyObject : UserModel) {
         
-        eventRequest.eventName = SegmentifyManager.userOperationEventName
+        beginUserEvent()
         eventRequest.userOperationStep = SegmentifyManager.signInStep
         
         let email = segmentifyObject.email
         let username = segmentifyObject.externalId
         
         guard email != nil || username != nil else {
-            print("Error - you must fill userId or email before accessing sendUserLogin event")
+            SegmentifyLog.log("Error - you must fill userId or email before accessing sendUserLogin event")
             return
         }
 
-        UserDefaults.standard.set(email, forKey: "SEGMENTIFY_EMAIL")
-        UserDefaults.standard.set(username, forKey: "SEGMENTIFY_USERNAME")
+        SegmentifyIdentity.store(email: email, username: username)
         
         
         if UserDefaults.standard.object(forKey: "UserSentUserId") != nil {
@@ -1325,14 +1434,14 @@ public class SegmentifyManager : NSObject {
     
     //Logout Event
     open func sendUserLogout(segmentifyObject : UserModel) {
-        eventRequest.eventName = SegmentifyManager.userOperationEventName
+        beginUserEvent()
         eventRequest.userOperationStep = SegmentifyManager.logoutStep
         
         let email = segmentifyObject.email
         let username = segmentifyObject.externalId
         
         guard email != nil || username != nil else {
-            print("Error - you must fill userId or email before accessing sendUserLogout event")
+            SegmentifyLog.log("Error - you must fill userId or email before accessing sendUserLogout event")
             return
         }
         
@@ -1361,19 +1470,18 @@ public class SegmentifyManager : NSObject {
     
     //User Update Event
     open func sendUserUpdate(segmentifyObject : UserModel) {
-        eventRequest.eventName = SegmentifyManager.userOperationEventName
+        beginUserEvent()
         eventRequest.userOperationStep = SegmentifyManager.updateUserStep
         
         let email = segmentifyObject.email
         let username = segmentifyObject.externalId
         
         guard email != nil || username != nil else {
-            print("Error - you must fill username or email before accessing sendUserUpdate event")
+            SegmentifyLog.log("Error - you must fill username or email before accessing sendUserUpdate event")
             return
         }
         
-        UserDefaults.standard.set(email, forKey: "SEGMENTIFY_EMAIL")
-        UserDefaults.standard.set(username, forKey: "SEGMENTIFY_USERNAME")
+        SegmentifyIdentity.store(email: email, username: username)
         
         
         if UserDefaults.standard.object(forKey: "UserSentUserId") != nil {
@@ -1409,7 +1517,7 @@ public class SegmentifyManager : NSObject {
 
     // Clear Last Search History Event
     open func sendUserClearLastSearchHistory(segmentifyObject : UserModel) {
-        eventRequest.eventName = SegmentifyManager.userOperationEventName
+        beginUserEvent()
         eventRequest.userOperationStep = SegmentifyManager.deleteLastSearchStep
 
         if UserDefaults.standard.object(forKey: "UserSentUserId") != nil {
@@ -1437,13 +1545,13 @@ public class SegmentifyManager : NSObject {
     //Change User Event
     @available(*, deprecated)
     open func sendChangeUser(segmentifyObject : UserChangeModel) {
-        print("Deprecated - This method is deprecated")
+        SegmentifyLog.log("Deprecated - This method is deprecated")
         return
     }
     
     //Checkout Purchase Event
     open func sendPurchase(segmentifyObject : CheckoutModel, callback: @escaping (_ recommendation: [RecommendationModel]) -> Void) {
-        eventRequest.eventName = SegmentifyManager.checkoutEventName
+        beginEvent(SegmentifyManager.checkoutEventName)
         eventRequest.checkoutStep = SegmentifyManager.paymentPurchaseStep
         eventRequest.instanceId = nil
         eventRequest.interactionId = nil
@@ -1452,12 +1560,12 @@ public class SegmentifyManager : NSObject {
         
         let totalPrice = segmentifyObject.totalPrice
         guard totalPrice != nil else {
-            print("Error - you must fill userId before accessing sendPurchase event")
+            SegmentifyLog.log("Error - you must fill userId before accessing sendPurchase event")
             return
         }
         let productList = segmentifyObject.productList
         guard productList != nil else {
-            print("Error - you must fill productList before accessing sendPurchase event method")
+            SegmentifyLog.log("Error - you must fill productList before accessing sendPurchase event method")
             return
         }
         if UserDefaults.standard.object(forKey: "UserSentUserId") != nil {
@@ -1500,7 +1608,7 @@ public class SegmentifyManager : NSObject {
     
     //Checkout Payment Event
     open func sendPaymentInformation(segmentifyObject : CheckoutModel, callback: @escaping (_ recommendation: [RecommendationModel]) -> Void) {
-        eventRequest.eventName = SegmentifyManager.checkoutEventName
+        beginEvent(SegmentifyManager.checkoutEventName)
         eventRequest.checkoutStep = SegmentifyManager.paymentInformationStep
         eventRequest.instanceId = nil
         eventRequest.interactionId = nil
@@ -1508,12 +1616,12 @@ public class SegmentifyManager : NSObject {
         
         let totalPrice = segmentifyObject.totalPrice
         guard totalPrice != nil else {
-            print("Error - you must fill userId before accessing sendPaymentInformation event method")
+            SegmentifyLog.log("Error - you must fill userId before accessing sendPaymentInformation event method")
             return
         }
         let productList = segmentifyObject.productList
         guard productList != nil else {
-            print("Error - you must fill productList before accessing sendPaymentInformation event method")
+            SegmentifyLog.log("Error - you must fill productList before accessing sendPaymentInformation event method")
             return
         }
         if UserDefaults.standard.object(forKey: "UserSentUserId") != nil {
@@ -1538,12 +1646,12 @@ public class SegmentifyManager : NSObject {
         eventRequest.totalPrice = totalPrice
         eventRequest.products  =  productList
         
-        setIDAndSendEvent()
+        setIDAndSendEventWithCallback(callback: callback)
     }
     
     //Checkout Customer Information Event
     open func sendCustomerInformation(segmentifyObject : CheckoutModel,callback: @escaping (_ recommendation: [RecommendationModel]) -> Void) {
-        eventRequest.eventName = SegmentifyManager.checkoutEventName
+        beginEvent(SegmentifyManager.checkoutEventName)
         eventRequest.checkoutStep = SegmentifyManager.customerInformationStep
         eventRequest.instanceId = nil
         eventRequest.interactionId = nil
@@ -1563,12 +1671,12 @@ public class SegmentifyManager : NSObject {
         
         let totalPrice = segmentifyObject.totalPrice
         guard totalPrice != nil else {
-            print("Error - you must fill userId before accessing sendCustomerInformation event method")
+            SegmentifyLog.log("Error - you must fill userId before accessing sendCustomerInformation event method")
             return
         }
         let productList = segmentifyObject.productList
         guard productList != nil else {
-            print("Error - you must fill productList before accessing sendCustomerInformation event method")
+            SegmentifyLog.log("Error - you must fill productList before accessing sendCustomerInformation event method")
             return
         }
         if UserDefaults.standard.object(forKey: "UserSentUserId") != nil {
@@ -1582,12 +1690,12 @@ public class SegmentifyManager : NSObject {
         eventRequest.totalPrice = totalPrice
         eventRequest.products  =  productList
         
-        setIDAndSendEvent()
+        setIDAndSendEventWithCallback(callback: callback)
     }
     
     //Checkout View Basket Event
     open func sendViewBasket(segmentifyObject : CheckoutModel, callback: @escaping (_ recommendation: [RecommendationModel]) -> Void) {
-        eventRequest.eventName = SegmentifyManager.checkoutEventName
+        beginEvent(SegmentifyManager.checkoutEventName)
         eventRequest.checkoutStep = SegmentifyManager.viewBasketStep
         eventRequest.instanceId = nil
         eventRequest.interactionId = nil
@@ -1610,12 +1718,12 @@ public class SegmentifyManager : NSObject {
 
         let totalPrice = segmentifyObject.totalPrice
         guard totalPrice != nil else {
-            print("Error - you must fill userId before accessing sendViewBasket event")
+            SegmentifyLog.log("Error - you must fill userId before accessing sendViewBasket event")
             return
         }
         let productList = segmentifyObject.productList
         guard productList != nil else {
-            print("Error - you must fill productList before accessing sendViewBasket event method")
+            SegmentifyLog.log("Error - you must fill productList before accessing sendViewBasket event method")
             return
         }
         if UserDefaults.standard.object(forKey: "UserSentUserId") != nil {
@@ -1635,27 +1743,31 @@ public class SegmentifyManager : NSObject {
     
     //Add or Remove Basket Event
     open func sendAddOrRemoveBasket(segmentifyObject : BasketModel) {
-        eventRequest.eventName = SegmentifyManager.basketOperationsEventName
+        beginEvent(SegmentifyManager.basketOperationsEventName)
         eventRequest.instanceId = nil
         eventRequest.interactionId = nil
         
         
         let step = segmentifyObject.step
         guard step != nil else {
-            print("Error - you must fill step before accessing sendAddOrRemoveBasket event method")
+            SegmentifyLog.log("Error - you must fill step before accessing sendAddOrRemoveBasket event method")
             return
         }
         let productId = segmentifyObject.productId
         guard productId != nil else {
-            print("Error - you must fill productId before accessing sendAddOrRemoveBasket event method")
+            SegmentifyLog.log("Error - you must fill productId before accessing sendAddOrRemoveBasket event method")
             return
         }
         let quantity = segmentifyObject.quantity
         guard quantity != nil else {
-            print("Error - you must fill quantity before accessing sendAddOrRemoveBasket event method")
+            SegmentifyLog.log("Error - you must fill quantity before accessing sendAddOrRemoveBasket event method")
             return
         }
-        eventRequest.basketStep = step
+        guard let basketStep = SegmentifyEventFields.basketStep(step) else {
+            SegmentifyLog.log("Error - basket event not sent: step must be add, remove or clear, but was \"\(step ?? "")\"")
+            return
+        }
+        eventRequest.basketStep = basketStep
         eventRequest.quantity = quantity
         eventRequest.productID = productId
         
@@ -1694,16 +1806,16 @@ public class SegmentifyManager : NSObject {
         let productSteps = [SegmentifyManager.wishlistAddStep, SegmentifyManager.wishlistRemoveStep, SegmentifyManager.wishlistDetailStep]
         if step == SegmentifyManager.wishlistViewFavoritesStep {
             guard segmentifyObject.favoritesList != nil else {
-                print("Error - you must fill favoritesList before accessing sendWishlist event method with step view-favorites")
+                SegmentifyLog.log("Error - you must fill favoritesList before accessing sendWishlist event method with step view-favorites")
                 return
             }
         } else {
             guard let step = step, productSteps.contains(step) else {
-                print("Error - you must fill step with add, remove, detail or view-favorites before accessing sendWishlist event method")
+                SegmentifyLog.log("Error - you must fill step with add, remove, detail or view-favorites before accessing sendWishlist event method")
                 return
             }
             guard let productId = segmentifyObject.productId, !productId.isEmpty else {
-                print("Error - you must fill productId before accessing sendWishlist event method with step \(step)")
+                SegmentifyLog.log("Error - you must fill productId before accessing sendWishlist event method with step \(step)")
                 return
             }
         }
@@ -1773,7 +1885,7 @@ public class SegmentifyManager : NSObject {
     //Product View Event
     @objc open func sendProductView(segmentifyObject : ProductModel, callback: @escaping (_ recommendation: [RecommendationModel]) -> Void) {
         
-        eventRequest.eventName = SegmentifyManager.productViewEventName
+        beginEvent(SegmentifyManager.productViewEventName)
         eventRequest.instanceId = nil
         eventRequest.interactionId = nil
         
@@ -1796,27 +1908,27 @@ public class SegmentifyManager : NSObject {
         
         let productId = segmentifyObject.productId
         guard productId != nil else {
-            print("Error - you must fill productId before accessing sendProductView event")
+            SegmentifyLog.log("Error - you must fill productId before accessing sendProductView event")
             return
         }
         let title = segmentifyObject.name
         guard title != nil else {
-            print("Error - you must fill title before accessing sendProductView event method")
+            SegmentifyLog.log("Error - you must fill title before accessing sendProductView event method")
             return
         }
         let url = segmentifyObject.url
         guard url != nil else {
-            print("Error - you must fill url before accessing sendProductView event method")
+            SegmentifyLog.log("Error - you must fill url before accessing sendProductView event method")
             return
         }
         let image = segmentifyObject.image
         guard image != nil else {
-            print("Error - you must fill image before accessing sendProductView event method")
+            SegmentifyLog.log("Error - you must fill image before accessing sendProductView event method")
             return
         }
         if segmentifyObject.category != nil {
             if segmentifyObject.categories != nil {
-                print("Error - you can not both fill category and categpries parameters")
+                SegmentifyLog.log("Error - you can not both fill category and categpries parameters")
                 return
             } else {
                 eventRequest.category = segmentifyObject.category
@@ -1825,13 +1937,13 @@ public class SegmentifyManager : NSObject {
             if let categories = segmentifyObject.categories {
                 eventRequest.categories = categories
             } else {
-                print("Error - you should fill one of category and categpries parameters")
+                SegmentifyLog.log("Error - you should fill one of category and categpries parameters")
                 return
             }
         }
         let price = segmentifyObject.price
         guard price != nil else {
-            print("Error - you must fill price before accessing sendProductView event method")
+            SegmentifyLog.log("Error - you must fill price before accessing sendProductView event method")
             return
         }
         if UserDefaults.standard.object(forKey: "UserSentUserId") != nil {
@@ -1875,12 +1987,16 @@ public class SegmentifyManager : NSObject {
     }
 
     @objc open func sendSearchPageView(segmentifyObject : SearchPageModel, callback: @escaping (_ searchResponse : SearchModel) -> Void) {
-        eventRequest.eventName = SegmentifyManager.searchEventName
+        beginEvent(SegmentifyManager.searchEventName)
         eventRequest.interactionId = nil
         eventRequest.instanceId = nil
         
         eventRequest.query = segmentifyObject.query
         eventRequest.type = "instant"
+        // The shared request still holds what the previous search set.
+        eventRequest.trigger = nil
+        eventRequest.ordering = nil
+        eventRequest.filters = nil
         if segmentifyObject.lang != nil {
             eventRequest.lang = segmentifyObject.lang
         }
@@ -1900,14 +2016,24 @@ public class SegmentifyManager : NSObject {
                 self.eventRequest.userID = UserDefaults.standard.object(forKey: "SEGMENTIFY_USER_ID") as? String
             }
         }
-        if self.eventRequest.sessionID == nil {
+        let onFailure = takeErrorHandler()
+        if !self.hasActiveSession() {
+            // The shared request is overwritten by the next event; keep this search.
+            let snapshot = EventSnapshot(of: eventRequest)
             self.getUserIdAndSessionIdRequest( success: { () -> Void in
-                self.sendSearchEvent(callback: { (response: SearchModel) in
+                snapshot.applySession(userId: self.eventRequest.userID, sessionId: self.eventRequest.sessionID)
+                self.sendSearchEvent(snapshot: snapshot, onFailure: onFailure, callback: { (response: SearchModel) in
                     callback(response)
                 })
+            }, failure: {
+                if let onFailure = onFailure {
+                    onFailure(SegmentifyError.noSession())
+                } else {
+                    callback(SegmentifyManager.failedSearchResult())
+                }
             })
         } else {
-            self.sendSearchEvent(callback: { (response: SearchModel) in
+            self.sendSearchEvent(onFailure: thenClearData(onFailure), callback: { (response: SearchModel) in
                 callback(response)
                 self.clearData()
             })
@@ -1915,29 +2041,18 @@ public class SegmentifyManager : NSObject {
     }
     
     open func sendFacetedSearchPageView(segmentifyObject : SearchFacetPageModel, callback: @escaping (_ facetedResponse : FacetedResponseModel) -> Void) {
-        eventRequest.eventName = SegmentifyManager.searchEventName
+        beginEvent(SegmentifyManager.searchEventName)
         eventRequest.interactionId = nil
         eventRequest.instanceId = nil
         
         eventRequest.query = segmentifyObject.query
         
-        if segmentifyObject.trigger != nil{
-            eventRequest.trigger = segmentifyObject.trigger
-        }
-        if segmentifyObject.type != nil{
-            eventRequest.type = segmentifyObject.type
-        }
-        if segmentifyObject.ordering != nil {
-            eventRequest.ordering = segmentifyObject.ordering
-        }
-        if segmentifyObject.filters != nil {
-            var filtersArray = [Any]()
-            segmentifyObject.filters?.forEach {
-                filter in
-                filtersArray.append(filter.nsDictionary)
-            }
-            eventRequest.filters = filtersArray
-        }
+        // Assigned unconditionally: the shared request still holds what the
+        // previous search set, and a search without filters must not send them.
+        eventRequest.trigger = segmentifyObject.trigger
+        eventRequest.type = segmentifyObject.type
+        eventRequest.ordering = segmentifyObject.ordering
+        eventRequest.filters = segmentifyObject.filters?.map { $0.nsDictionary }
         if segmentifyObject.lang != nil {
             eventRequest.lang = segmentifyObject.lang
         }
@@ -1957,14 +2072,24 @@ public class SegmentifyManager : NSObject {
                 self.eventRequest.userID = UserDefaults.standard.object(forKey: "SEGMENTIFY_USER_ID") as? String
             }
         }
-        if self.eventRequest.sessionID == nil {
+        let onFailure = takeErrorHandler()
+        if !self.hasActiveSession() {
+            // The shared request is overwritten by the next event; keep this search.
+            let snapshot = EventSnapshot(of: eventRequest)
             self.getUserIdAndSessionIdRequest( success: { () -> Void in
-                self.sendSearchFacetedEvent(callback: { (response: FacetedResponseModel) in
+                snapshot.applySession(userId: self.eventRequest.userID, sessionId: self.eventRequest.sessionID)
+                self.sendSearchFacetedEvent(snapshot: snapshot, onFailure: onFailure, callback: { (response: FacetedResponseModel) in
                     callback(response)
                 })
+            }, failure: {
+                if let onFailure = onFailure {
+                    onFailure(SegmentifyError.noSession())
+                } else {
+                    callback(self.makeEmptyFacetedResponse())
+                }
             })
         } else {
-            self.sendSearchFacetedEvent(callback: { (response: FacetedResponseModel) in
+            self.sendSearchFacetedEvent(onFailure: thenClearData(onFailure), callback: { (response: FacetedResponseModel) in
                 callback(response)
                 self.clearData()
             })
@@ -1974,7 +2099,7 @@ public class SegmentifyManager : NSObject {
     //Page View Event
     @objc open func sendPageView(segmentifyObject : PageModel, callback: @escaping (_ recommendation: [RecommendationModel]) -> Void) {
 
-        eventRequest.eventName = SegmentifyManager.pageViewEventName
+        beginEvent(SegmentifyManager.pageViewEventName)
         eventRequest.interactionId = nil
         eventRequest.instanceId = nil
         
@@ -1995,7 +2120,7 @@ public class SegmentifyManager : NSObject {
         }
         let category = segmentifyObject.category
         guard category != nil else {
-            print("Error - you must fill category before accessing sendPageView event method")
+            SegmentifyLog.log("Error - you must fill category before accessing sendPageView event method")
             return
         }
         if UserDefaults.standard.object(forKey: "UserSentUserId") != nil {
@@ -2018,10 +2143,10 @@ public class SegmentifyManager : NSObject {
     
     //Custom Event
     @objc open func sendCustomEvent(segmentifyObject : CustomEventModel, callback: @escaping (_ recommendation: [RecommendationModel]) -> Void) {
-        eventRequest.eventName = SegmentifyManager.customEventName
+        beginEvent(SegmentifyManager.customEventName)
         let type = segmentifyObject.type
         guard type != nil else {
-            print("Error - you must fill type before accessing sendCustomEvent event method")
+            SegmentifyLog.log("Error - you must fill type before accessing sendCustomEvent event method")
             return
         }
         if UserDefaults.standard.object(forKey: "UserSentUserId") != nil {
@@ -2055,7 +2180,7 @@ public class SegmentifyManager : NSObject {
     }
     
     func sendWidgetView(segmentifyObject: InteractionModel) {
-        eventRequest.eventName = SegmentifyManager.interactionEventName
+        beginEvent(SegmentifyManager.interactionEventName)
         eventRequest.userOperationStep = SegmentifyManager.widgetViewStep
     }
     
@@ -2078,7 +2203,7 @@ public class SegmentifyManager : NSObject {
                 SegmentifyConnectionManager.sharedInstance.request(
                     requestModel: request,
                     success: { _ in },
-                    failure: { error in print("Error - push click interaction failed: \(error)") }
+                    failure: { error in SegmentifyLog.log("Error - push click interaction failed: \(error)") }
                 )
             }
         }
@@ -2102,12 +2227,17 @@ public class SegmentifyManager : NSObject {
         request.sessionID = sessionId
         return request
     }
+
+    func sendClick(segmentifyObject : InteractionModel) {
+        beginEvent(SegmentifyManager.interactionEventName)
+        eventRequest.userOperationStep = SegmentifyManager.clickStep
+    }
     
     //Alternative Events
     //Register Event
     open func sendUserRegister(username : String?, fullName : String?, email : String?, mobilePhone : String?, gender : String?, age : String?, birthdate : String?) {
-        eventRequest.eventName = SegmentifyManager.userOperationEventName
-        eventRequest.userOperationStep = SegmentifyManager.updateUserStep
+        beginUserEvent()
+        eventRequest.userOperationStep = SegmentifyManager.registerStep
         
         eventRequest.interactionId = nil
         eventRequest.instanceId = nil
@@ -2144,7 +2274,7 @@ public class SegmentifyManager : NSObject {
     
     //Login Event
     open func sendUserLogin(username: String?, email: String?) {
-        eventRequest.eventName = SegmentifyManager.userOperationEventName
+        beginUserEvent()
         eventRequest.userOperationStep = SegmentifyManager.signInStep
         
         eventRequest.interactionId = nil
@@ -2167,8 +2297,8 @@ public class SegmentifyManager : NSObject {
     
     //Logout Event
     open func sendUserLogout(username: String?, email: String?) {
-        eventRequest.eventName = SegmentifyManager.userOperationEventName
-        eventRequest.userOperationStep = SegmentifyManager.signInStep
+        beginUserEvent()
+        eventRequest.userOperationStep = SegmentifyManager.logoutStep
         
         eventRequest.interactionId = nil
         eventRequest.instanceId = nil
@@ -2191,7 +2321,7 @@ public class SegmentifyManager : NSObject {
     
     //User Update Event
     open func sendUserUpdate(username : String?, fullName : String?, email : String?, mobilePhone : String?, gender : String?, age : String?, birthdate : String?, isRegistered : AnyObject?, isLogin : AnyObject?) {
-        eventRequest.eventName = SegmentifyManager.userOperationEventName
+        beginUserEvent()
         eventRequest.userOperationStep = SegmentifyManager.updateUserStep
         eventRequest.externalId = username
         eventRequest.interactionId = nil
@@ -2236,7 +2366,7 @@ public class SegmentifyManager : NSObject {
 
     //Checkout Purchase Event
     open func sendPurchase(totalPrice : NSNumber, productList:[Any], orderNo : String?,lang :String?,  params :[String:AnyObject]?, callback: @escaping (_ recommendation: [RecommendationModel]) -> Void) {
-        eventRequest.eventName = SegmentifyManager.checkoutEventName
+        beginEvent(SegmentifyManager.checkoutEventName)
         eventRequest.totalPrice = totalPrice
         eventRequest.products = productList
         eventRequest.checkoutStep = SegmentifyManager.paymentPurchaseStep
@@ -2267,7 +2397,7 @@ public class SegmentifyManager : NSObject {
     
     //Checkout Payment Event
     open func sendPaymentInformation(totalPrice : NSNumber, productList : [Any],lang :String?,  params :[String:AnyObject]?, callback: @escaping (_ recommendation: [RecommendationModel]) -> Void) {
-        eventRequest.eventName = SegmentifyManager.checkoutEventName
+        beginEvent(SegmentifyManager.checkoutEventName)
         eventRequest.totalPrice = totalPrice
         eventRequest.checkoutStep = SegmentifyManager.paymentInformationStep
         eventRequest.interactionId = nil
@@ -2294,7 +2424,7 @@ public class SegmentifyManager : NSObject {
     
     //Checkout Customer Information Event
     open func sendCustomerInformation(totalPrice : NSNumber, productList : [Any],lang :String?,  params :[String:AnyObject]?, callback: @escaping (_ recommendation: [RecommendationModel]) -> Void) {
-        eventRequest.eventName = SegmentifyManager.checkoutEventName
+        beginEvent(SegmentifyManager.checkoutEventName)
         eventRequest.totalPrice = totalPrice
         eventRequest.products = productList
         eventRequest.checkoutStep = SegmentifyManager.customerInformationStep
@@ -2322,7 +2452,7 @@ public class SegmentifyManager : NSObject {
     
     //Checkout View Basket Event
     open func sendViewBasket(totalPrice : NSNumber, productList : [Any], currency : String?,lang :String?, params :[String:AnyObject]?, callback: @escaping (_ recommendation: [RecommendationModel]) -> Void) {
-        eventRequest.eventName = SegmentifyManager.checkoutEventName
+        beginEvent(SegmentifyManager.checkoutEventName)
         eventRequest.totalPrice = totalPrice
         eventRequest.products = productList
         eventRequest.checkoutStep = SegmentifyManager.viewBasketStep
@@ -2353,8 +2483,13 @@ public class SegmentifyManager : NSObject {
     
     //Add or Remove Basket Event
     open func sendAddOrRemoveBasket(basketStep : String, productID : String, quantity : NSNumber,price : NSNumber?) {
-        eventRequest.eventName = SegmentifyManager.basketOperationsEventName
-        eventRequest.basketStep = basketStep
+        // An unknown step makes the backend reject the whole call (SFY-29151).
+        guard let step = SegmentifyEventFields.basketStep(basketStep) else {
+            SegmentifyLog.log("Error - basket event not sent: step must be add, remove or clear, but was \"\(basketStep)\"")
+            return
+        }
+        beginEvent(SegmentifyManager.basketOperationsEventName)
+        eventRequest.basketStep = step
         eventRequest.productID = productID
         eventRequest.quantity = quantity
         eventRequest.interactionId = nil
@@ -2376,7 +2511,7 @@ public class SegmentifyManager : NSObject {
     //Product View Event
     @objc open func sendProductView(productID : String, title : String, category : [String], price : NSNumber, brand : String?, inStock : AnyObject?, url: String, image : String,imageXS: String?, imageS: String?, imageM: String?, imageL: String?, imageXL: String?, gender:String?, colors:[String]?, sizes:[String]?, labels:[String]?,noUpdate:AnyObject? ,lang :String?,  params :[String:AnyObject]?, region :String?,  callback: @escaping (_ recommendation: [RecommendationModel]) -> Void ) {
         
-        eventRequest.eventName = SegmentifyManager.productViewEventName
+        beginEvent(SegmentifyManager.productViewEventName)
         eventRequest.productID = productID
         eventRequest.title = title
         eventRequest.price = price
@@ -2403,48 +2538,27 @@ public class SegmentifyManager : NSObject {
                 self.eventRequest.userID = UserDefaults.standard.object(forKey: "SEGMENTIFY_USER_ID") as? String
             }
         }
-        if let brand = brand {
-            eventRequest.brand = brand
-        }
-        if let inStock = inStock {
-            eventRequest.inStock = inStock as? Bool
-        }
-        if let imageXS = imageXS {
-            eventRequest.imageXS = imageXS
-        }
-        if let imageS = imageS {
-            eventRequest.imageS = imageS
-        }
-        if let imageM = imageM {
-            eventRequest.imageM = imageM
-        }
-        if let imageL = imageL {
-            eventRequest.imageL = imageL
-        }
-        if let imageXL = imageXL {
-            eventRequest.imageXL = imageXL
-        }
-        if let gender = gender {
-            eventRequest.gender = gender
-        }
-        if let colors = colors {
-            eventRequest.colors = colors
-        }
-        if let sizes = sizes {
-            eventRequest.sizes = sizes
-        }
-        if let labels = labels {
-            eventRequest.labels = labels
-        }
-        if let noUpdate = noUpdate {
-            eventRequest.noUpdate = noUpdate as? Bool
-        }
+        // Set every optional detail, also to nil: the request is shared, and a
+        // detail left alone would be the previous product's, or for gender the
+        // user's from a user event (SFY-29442).
+        eventRequest.brand = brand
+        eventRequest.inStock = inStock as? Bool
+        eventRequest.imageXS = imageXS
+        eventRequest.imageS = imageS
+        eventRequest.imageM = imageM
+        eventRequest.imageL = imageL
+        eventRequest.imageXL = imageXL
+        eventRequest.gender = gender
+        eventRequest.colors = colors
+        eventRequest.sizes = sizes
+        eventRequest.labels = labels
+        eventRequest.noUpdate = noUpdate as? Bool
         setIDAndSendEventWithCallback(callback: callback)
     }
     
     //Page View Event
     @objc open func sendPageView(category : String, subCategory : String?,recommendIds: [String]?, lang: String?, params :[String:AnyObject]? , callback: @escaping (_ recommendation: [RecommendationModel]) -> Void) {
-        eventRequest.eventName = SegmentifyManager.pageViewEventName
+        beginEvent(SegmentifyManager.pageViewEventName)
         eventRequest.category = category
         eventRequest.interactionId = nil
         eventRequest.instanceId = nil
@@ -2481,7 +2595,7 @@ public class SegmentifyManager : NSObject {
     }
     
     open func sendCustomEvent(type : String, params :[String:AnyObject]?, lang : String?, callback: @escaping (_ recommendation: [RecommendationModel]) -> Void) {
-        eventRequest.eventName = SegmentifyManager.customEventName
+        beginEvent(SegmentifyManager.customEventName)
         eventRequest.type = type
         
         if UserDefaults.standard.object(forKey: "UserSentUserId") != nil {
@@ -2507,7 +2621,7 @@ public class SegmentifyManager : NSObject {
     }
     
     open func sendImpression(instanceId : String, interactionId : String) {
-        eventRequest.eventName = SegmentifyManager.interactionEventName
+        beginEvent(SegmentifyManager.interactionEventName)
         eventRequest.type = SegmentifyManager.impressionStep
         eventRequest.instanceId = instanceId
         eventRequest.interactionId = interactionId
@@ -2524,7 +2638,7 @@ public class SegmentifyManager : NSObject {
     }
     
     open func sendWidgetView(instanceId : String, interactionId : String) {
-        eventRequest.eventName = SegmentifyManager.interactionEventName
+        beginEvent(SegmentifyManager.interactionEventName)
         eventRequest.type = SegmentifyManager.widgetViewStep
         eventRequest.instanceId = instanceId
         eventRequest.interactionId = interactionId
@@ -2541,7 +2655,7 @@ public class SegmentifyManager : NSObject {
     }
 
     open func sendSearchClickView(instanceId : String, interactionId : String) {
-        eventRequest.eventName = SegmentifyManager.interactionEventName
+        beginEvent(SegmentifyManager.interactionEventName)
         eventRequest.type = SegmentifyManager.searchStep
         eventRequest.instanceId = instanceId
         eventRequest.interactionId = interactionId
@@ -2558,7 +2672,7 @@ public class SegmentifyManager : NSObject {
     }
     
     open func sendClickView(instanceId : String, interactionId : String) {
-        eventRequest.eventName = SegmentifyManager.interactionEventName
+        beginEvent(SegmentifyManager.interactionEventName)
         eventRequest.type = SegmentifyManager.clickStep
         eventRequest.instanceId = instanceId
         eventRequest.interactionId = interactionId
@@ -2582,68 +2696,23 @@ public class SegmentifyManager : NSObject {
     
     //Banner Impression Event
     open func sendBannerImpressionEvent(segmentifyObject : BannerOperationsModel) {
-        
-        if segmentifyObject.type == nil {
-            segmentifyObject.type = SegmentifyManager.bannerImpressionStep
-        }
-        
-        if UserDefaults.standard.object(forKey: "UserSentUserId") != nil {
-            eventRequest.userID = UserDefaults.standard.object(forKey: "UserSentUserId") as? String
-        } else {
-            if UserDefaults.standard.object(forKey: "SEGMENTIFY_USER_ID") != nil {
-                self.eventRequest.userID = UserDefaults.standard.object(forKey: "SEGMENTIFY_USER_ID") as? String
-            }
-        }
-        
-        eventRequest.eventName = SegmentifyManager.bannerOperationsEventName
-        eventRequest.title = segmentifyObject.title
-        eventRequest.group = segmentifyObject.group
-        eventRequest.order = segmentifyObject.order
-        eventRequest.productID = segmentifyObject.productId
-        eventRequest.categories = segmentifyObject.category
-        eventRequest.brand = segmentifyObject.brand
-        eventRequest.label = segmentifyObject.label
-        eventRequest.type = segmentifyObject.type
-
-        setIDAndSendEvent()
+        sendBannerOperation(segmentifyObject, step: SegmentifyManager.bannerImpressionStep)
     }
-    
+
     //Banner Click Event
     open func sendBannerClickEvent(segmentifyObject : BannerOperationsModel) {
-        
-        if segmentifyObject.type == nil {
-            segmentifyObject.type = SegmentifyManager.bannerClickStep
-        }
-        
-        if UserDefaults.standard.object(forKey: "UserSentUserId") != nil {
-            eventRequest.userID = UserDefaults.standard.object(forKey: "UserSentUserId") as? String
-        } else {
-            if UserDefaults.standard.object(forKey: "SEGMENTIFY_USER_ID") != nil {
-                self.eventRequest.userID = UserDefaults.standard.object(forKey: "SEGMENTIFY_USER_ID") as? String
-            }
-        }
-        
         self.addClickedBanner(banner: segmentifyObject)
-        eventRequest.eventName = SegmentifyManager.bannerOperationsEventName
-        eventRequest.title = segmentifyObject.title
-        eventRequest.group = segmentifyObject.group
-        eventRequest.order = segmentifyObject.order
-        eventRequest.productID = segmentifyObject.productId
-        eventRequest.categories = segmentifyObject.category
-        eventRequest.brand = segmentifyObject.brand
-        eventRequest.label = segmentifyObject.label
-        eventRequest.type = segmentifyObject.type
-        
-        setIDAndSendEvent()
+        sendBannerOperation(segmentifyObject, step: SegmentifyManager.bannerClickStep)
     }
-    
+
     //Banner Update Event
     open func sendBannerUpdateEvent(segmentifyObject : BannerOperationsModel) {
-        
-        if segmentifyObject.type == nil {
-            segmentifyObject.type = SegmentifyManager.bannerUpdateStep
-        }
-        
+        sendBannerOperation(segmentifyObject, step: SegmentifyManager.bannerUpdateStep)
+    }
+
+    /// One banner event. `step` is its type unless the app set one on its
+    /// object; the app's object is read and never written to.
+    private func sendBannerOperation(_ banner: BannerOperationsModel, step: String) {
         if UserDefaults.standard.object(forKey: "UserSentUserId") != nil {
             eventRequest.userID = UserDefaults.standard.object(forKey: "UserSentUserId") as? String
         } else {
@@ -2651,12 +2720,20 @@ public class SegmentifyManager : NSObject {
                 self.eventRequest.userID = UserDefaults.standard.object(forKey: "SEGMENTIFY_USER_ID") as? String
             }
         }
-        
-        eventRequest.eventName = SegmentifyManager.bannerOperationsEventName
+
+        beginEvent(SegmentifyManager.bannerOperationsEventName)
+        eventRequest.title = banner.title
+        eventRequest.group = banner.group
+        eventRequest.order = banner.order
+        eventRequest.productID = banner.productId
+        eventRequest.categories = banner.category
+        eventRequest.brand = banner.brand
+        eventRequest.label = banner.label
+        eventRequest.type = banner.type ?? step
 
         setIDAndSendEvent()
     }
-    
+
     //Banner GroupView Event
     open func sendBannerGroupViewEvent(segmentifyObject : BannerGroupViewModel) {
         
@@ -2674,9 +2751,9 @@ public class SegmentifyManager : NSObject {
             }
         }
         
+        beginEvent(SegmentifyManager.internalBannerGroupEventName)
         eventRequest.group = segmentifyObject.group
         eventRequest.banners = bannerArray
-        eventRequest.eventName = SegmentifyManager.internalBannerGroupEventName
         
         setIDAndSendEvent()
     }
@@ -2698,9 +2775,9 @@ public class SegmentifyManager : NSObject {
             }
         }
         
+        beginEvent(SegmentifyManager.internalBannerGroupEventName)
         eventRequest.group = segmentifyObject.group
         eventRequest.banners = bannerArray
-        eventRequest.eventName = SegmentifyManager.internalBannerGroupEventName
         
         setIDAndSendEvent()
     }
@@ -2749,93 +2826,274 @@ public class SegmentifyManager : NSObject {
         }
     }
     
+    /// See `SegmentifyManager.resetIdentity()`.
+    func forgetIdentity() {
+        let defaults = UserDefaults.standard
+        for key in ["SEGMENTIFY_USER_ID", SessionWindow.sessionKey, SessionWindow.endKey, "UserSentUserId",
+                    "SEGMENTIFY_PUSH_CAMPAIGN_ID", "SEGMENTIFY_PUSH_CAMPAIGN_PRODUCT_ID"] {
+            defaults.removeObject(forKey: key)
+        }
+        eventRequest.userID = nil
+        eventRequest.sessionID = nil
+        clickedBanners.removeAll()
+        cdpEventService.forgetProfile()
+    }
+
     func removeUserParameters() {
         eventRequest.extra.removeAll()
     }
 
     func initSessionId(sessionId :String!){
-        let nw  =  NSDate().timeIntervalSince1970
-        _ = round(NSDate().timeIntervalSince1970)
-        let nowDate = Date(timeIntervalSince1970: nw)
-        
-        let y=nowDate.addingTimeInterval(TimeInterval(SegmentifyManager._sessionKeepSecond))
-        let newDate = y
-        let addedInterval = round(newDate.timeIntervalSince1970)
-        _ = Date(timeIntervalSince1970: TimeInterval(addedInterval))
-        UserDefaults.standard.set(sessionId ,forKey: "SEGMENTIFY_SESSION_ID")
-        UserDefaults.standard.set(addedInterval,forKey: "SEGMENTIFY_SESSION_ID_TIMESTAMP")
+        SessionWindow.start(sessionId: sessionId, keepSeconds: SegmentifyManager._sessionKeepSecond)
     }
-    
-    //private func
-    private func getUserIdAndSessionIdRequest(success : @escaping () -> Void) {
-        
-        var requestURL : URL!
-        let dataCenterUrl:String = SegmentifyManager.setup.dataCenterUrl!
-        if UserDefaults.standard.object(forKey: "SEGMENTIFY_USER_ID") != nil {
-            requestURL = URL(string: dataCenterUrl + "/get/key?count=1")!
-        } else {
-            requestURL = URL(string: dataCenterUrl + "/get/key?count=2")!
+
+    /// True when the in-memory session can be used: it exists and its window
+    /// has not passed. An ended session is forgotten (SFY-28779).
+    private func hasActiveSession() -> Bool {
+        guard eventRequest.sessionID != nil else {
+            return false
         }
-        let urlRequest: NSMutableURLRequest = NSMutableURLRequest(url: requestURL)
-        let task = SegmentifyConnectionManager.urlSession.dataTask(with: urlRequest as URLRequest) {
+        guard SessionWindow.isOpen() else {
+            eventRequest.sessionID = nil
+            return false
+        }
+        return true
+    }
+
+    // MARK: Session bootstrap
+
+    private typealias SessionWaiter = (success: () -> Void, failure: (() -> Void)?)
+
+    /// Fetches the user id and session id. Callers that arrive while a request
+    /// is running wait for it instead of starting their own. Transport errors
+    /// and 5xx answers are retried after `sessionRetryDelays`; every caller
+    /// then hears back exactly once, on the main queue.
+    private func getUserIdAndSessionIdRequest(success : @escaping () -> Void, failure: (() -> Void)? = nil) {
+        sessionLock.lock()
+        sessionWaiters.append((success: success, failure: failure))
+        let alreadyRequesting = isRequestingSession
+        isRequestingSession = true
+        sessionLock.unlock()
+
+        if !alreadyRequesting {
+            performSessionRequest(attempt: 1)
+        }
+    }
+
+    private func performSessionRequest(attempt: Int) {
+        if let userId = UserDefaults.standard.string(forKey: "SEGMENTIFY_USER_ID"),
+           let sessionId = SessionWindow.storedSessionId() {
+            eventRequest.userID = userId
+            eventRequest.sessionID = sessionId
+            finishSessionRequest(succeeded: true)
+            return
+        }
+        let keyCount = UserDefaults.standard.object(forKey: "SEGMENTIFY_USER_ID") != nil ? 1 : 2
+        guard let dataCenterUrl = SegmentifyManager.setup.dataCenterUrl,
+              let requestURL = URL(string: dataCenterUrl + "/get/key?count=\(keyCount)") else {
+            finishSessionRequest(succeeded: false)
+            return
+        }
+
+        var keyRequest = URLRequest(url: requestURL)
+        SegmentifyUserAgent.apply(to: &keyRequest)
+        let task = SegmentifyConnectionManager.urlSession.dataTask(with: keyRequest, completionHandler: SegmentifyRequestObservation.observing(keyRequest) {
             (data, response, error) -> Void in
-            
-            if response == nil {
-                self.getUserIdAndSessionIdRequest( success: { () -> Void in
-                    self.sendEvent(callback: { (response: [RecommendationModel]) in
-                        //callback(response)
-                    })
-                })
-            } else {
-                let httpResponse = response as! HTTPURLResponse
-                let statusCode = httpResponse.statusCode
-                
-                if (statusCode == 200) {
-                    do{
-                        if let jsonArray = try JSONSerialization.jsonObject(with: data!, options: []) as? NSArray {
-                            
-                            if jsonArray.count > 1 {
-                                self.eventRequest.userID = jsonArray[0] as? String
-                                self.eventRequest.sessionID = jsonArray[1] as? String
-                                self.initSessionId(sessionId: jsonArray[1] as? String)
-                                UserDefaults.standard.set(self.eventRequest.userID, forKey: "SEGMENTIFY_USER_ID")
-                            } else {
-                                
-                                let nw  =  NSDate().timeIntervalSince1970
-                                let nowInterval = round(NSDate().timeIntervalSince1970)
-                                _ = Date(timeIntervalSince1970: nw)
-                                
-                                if UserDefaults.standard.object(forKey: "SEGMENTIFY_SESSION_ID_TIMESTAMP") != nil{
-                                    let lastStamp = nowInterval + round(Double(SegmentifyManager._sessionKeepSecond))
-                                    UserDefaults.standard.set(lastStamp,forKey: "SEGMENTIFY_SESSION_ID_TIMESTAMP")
-                                } else{
-                                    self.initSessionId(sessionId: jsonArray[1] as? String)
-                                }
 
-                                let getLastStamp = UserDefaults.standard.object(forKey: "SEGMENTIFY_SESSION_ID_TIMESTAMP")
-                                let getLastStampToDouble = getLastStamp  as! Double
-                                if (nowInterval <= getLastStampToDouble) {
-                                    print(nowInterval)
-                                    print(getLastStampToDouble)
+            guard let httpResponse = response as? HTTPURLResponse else {
+                self.retrySessionRequestOrFail(after: attempt)
+                return
+            }
+            guard httpResponse.statusCode == 200 else {
+                if httpResponse.statusCode >= 500 || httpResponse.statusCode == 429 || httpResponse.statusCode == 408 {
+                    self.retrySessionRequestOrFail(after: attempt)
+                } else {
+                    self.finishSessionRequest(succeeded: false)
+                }
+                return
+            }
+            guard let data = data,
+                  let jsonArray = (try? JSONSerialization.jsonObject(with: data, options: [])) as? NSArray,
+                  jsonArray.count > 0 else {
+                self.finishSessionRequest(succeeded: false)
+                return
+            }
 
-                                    let sessionId = UserDefaults.standard.object(forKey: "SEGMENTIFY_SESSION_ID") as? String
-                                    self.eventRequest.sessionID = sessionId
-                                } else {
-                                    let lastStamp = nowInterval + round(Double(SegmentifyManager._sessionKeepSecond))
-                                    UserDefaults.standard.set(lastStamp, forKey: "SEGMENTIFY_SESSION_ID_TIMESTAMP")
-                                    UserDefaults.standard.set(jsonArray[0] as? String, forKey: "SEGMENTIFY_SESSION_ID")
-                                    self.eventRequest.sessionID = jsonArray[0] as? String
-                                }
-                            }
-                        }
-                        success()
-                    }catch {
-                        print("Error with Json: \(error)")
-                    }
+            self.storeSessionKeys(jsonArray)
+            self.finishSessionRequest(succeeded: true)
+        })
+        task.resume()
+    }
+
+    private func retrySessionRequestOrFail(after attempt: Int) {
+        let delays = SegmentifyManager.sessionRetryDelays
+        guard attempt <= delays.count else {
+            finishSessionRequest(succeeded: false)
+            return
+        }
+        // Default QoS: utility work can be held back for seconds on a busy device.
+        DispatchQueue.global().asyncAfter(deadline: .now() + delays[attempt - 1]) {
+            self.performSessionRequest(attempt: attempt + 1)
+        }
+    }
+
+    private func finishSessionRequest(succeeded: Bool) {
+        sessionLock.lock()
+        let waiters = sessionWaiters
+        sessionWaiters.removeAll()
+        isRequestingSession = false
+        sessionLock.unlock()
+
+        DispatchQueue.main.async {
+            if succeeded {
+                self.sendWaitingEvents()
+            }
+            for waiter in waiters {
+                if succeeded {
+                    waiter.success()
+                } else {
+                    waiter.failure?()
                 }
             }
         }
-        task.resume()
+    }
+
+    // MARK: Error callback
+
+    /// Runs `send`, one of the `callback:`-only methods, so that its failure
+    /// goes to `onError`.
+    func reportingErrors(to onError: @escaping (SegmentifyError) -> Void, _ send: () -> Void) {
+        pendingErrorHandler = onError
+        send()
+
+        // Still there: the method returned before it got to sending.
+        if pendingErrorHandler != nil {
+            pendingErrorHandler = nil
+            let error = SegmentifyError(message: "The event was not sent: a required field is missing or not valid, see the log")
+            DispatchQueue.main.async { onError(error) }
+        }
+    }
+
+    /// `onFailure` followed by the clean-up a call with a session does after
+    /// its answer.
+    private func thenClearData(_ onFailure: ((SegmentifyError) -> Void)?) -> ((SegmentifyError) -> Void)? {
+        guard let onFailure = onFailure else {
+            return nil
+        }
+        return { (error: SegmentifyError) in
+            onFailure(error)
+            self.clearData()
+        }
+    }
+
+    /// The error handler of the call being made, when it was made through an
+    /// `onError` variant. Taking it means the call got as far as sending.
+    func takeErrorHandler() -> ((SegmentifyError) -> Void)? {
+        defer { pendingErrorHandler = nil }
+        return pendingErrorHandler
+    }
+
+    // MARK: Events waiting for a session
+
+    /// Keeps the event until a session exists. Every successful session request
+    /// sends all waiting events, oldest first.
+    private func sendWhenSessionIsReady(
+        _ snapshot: EventSnapshot,
+        callback: ((_ recommendation: [RecommendationModel]) -> Void)?,
+        onFailure: ((SegmentifyError) -> Void)? = nil
+    ) {
+        if !snapshot.isConfigured {
+            logWaitingEvent("refused, SegmentifyManager.config was not called", snapshot)
+            DispatchQueue.main.async {
+                if let onFailure = onFailure {
+                    onFailure(SegmentifyError.from(SegmentifyNetworkError.notConfigured))
+                } else {
+                    callback?([])
+                }
+            }
+            return
+        }
+        sessionLock.lock()
+        waitingEvents.append((snapshot: snapshot, callback: callback, onFailure: onFailure))
+        var dropped: WaitingEvent?
+        if waitingEvents.count > SegmentifyManager.maxWaitingEvents {
+            dropped = waitingEvents.removeFirst()
+        }
+        sessionLock.unlock()
+
+        if let dropped = dropped {
+            logWaitingEvent("dropped, too many events are waiting for a session", dropped.snapshot)
+            if let onFailure = dropped.onFailure {
+                DispatchQueue.main.async { onFailure(SegmentifyError(message: "The event was dropped: too many events are waiting for a session")) }
+            } else if let droppedCallback = dropped.callback {
+                DispatchQueue.main.async { droppedCallback([]) }
+            }
+        }
+
+        getUserIdAndSessionIdRequest(success: {}, failure: { self.sessionFailedForWaitingEvents() })
+    }
+
+    private func sendWaitingEvents() {
+        sessionLock.lock()
+        let events = waitingEvents
+        waitingEvents.removeAll()
+        sessionLock.unlock()
+
+        for event in events {
+            event.snapshot.applySession(userId: eventRequest.userID, sessionId: eventRequest.sessionID)
+            let callback = event.callback
+            sendEvent(snapshot: event.snapshot, onFailure: event.onFailure, callback: { (response: [RecommendationModel]) in
+                callback?(response)
+            })
+        }
+    }
+
+    /// No session could be obtained. Events with a callback answer it with an
+    /// empty result and are given up; events without one have nobody to tell,
+    /// so they stay and go out with the next session (next event or foreground).
+    private func sessionFailedForWaitingEvents() {
+        sessionLock.lock()
+        let answered = waitingEvents.filter { $0.callback != nil }
+        waitingEvents = waitingEvents.filter { $0.callback == nil }
+        let kept = waitingEvents
+        sessionLock.unlock()
+
+        for event in answered {
+            if let onFailure = event.onFailure {
+                onFailure(SegmentifyError.noSession())
+            } else {
+                event.callback?([])
+            }
+        }
+        for event in kept {
+            logWaitingEvent("kept until a session is available", event.snapshot)
+        }
+    }
+
+    private func logWaitingEvent(_ message: String, _ snapshot: EventSnapshot) {
+        SegmentifyLog.log("event \(snapshot.eventName ?? "unknown") \(message)")
+    }
+
+    /// Stores the keys returned by `/get/key`. A key is requested only when the
+    /// stored session cannot be used, so a single key is always a new session.
+    private func storeSessionKeys(_ jsonArray: NSArray) {
+        if jsonArray.count > 1 {
+            eventRequest.userID = jsonArray[0] as? String
+            UserDefaults.standard.set(eventRequest.userID, forKey: "SEGMENTIFY_USER_ID")
+            eventRequest.sessionID = jsonArray[1] as? String
+        } else {
+            eventRequest.sessionID = jsonArray[0] as? String
+        }
+        initSessionId(sessionId: eventRequest.sessionID)
+    }
+
+    /// Back to a process that never configured the SDK.
+    static func testingUnconfigure() {
+        segmentifySharedInstance = nil
+        setup.apiKey = nil
+        setup.dataCenterUrl = nil
+        setup.subDomain = nil
+        setup.dataCenterUrlPush = nil
     }
 
     func testingPrepareNetworkSession(
@@ -2844,11 +3102,24 @@ public class SegmentifyManager : NSObject {
     ) {
         eventRequest.userID = userId
         eventRequest.sessionID = sessionId
+        SessionWindow.extend(keepSeconds: SegmentifyManager._sessionKeepSecond)
+    }
+
+    /// True when no key request is running and nobody waits for one.
+    var testingClickedBannerCount: Int { clickedBanners.count }
+
+    var testingIsSessionRequestIdle: Bool {
+        sessionLock.lock()
+        defer { sessionLock.unlock() }
+        return !isRequestingSession && sessionWaiters.isEmpty
     }
 
     func testingClearNetworkSession() {
         eventRequest.sessionID = nil
         eventRequest.userTraitsProperties = nil
+        sessionLock.lock()
+        waitingEvents.removeAll()
+        sessionLock.unlock()
     }
 
     func testingConfigureFacetedSearch(
@@ -2856,7 +3127,7 @@ public class SegmentifyManager : NSObject {
         type: String? = nil,
         lang: String? = "EN"
     ) {
-        eventRequest.eventName = SegmentifyManager.searchEventName
+        beginEvent(SegmentifyManager.searchEventName)
         eventRequest.interactionId = nil
         eventRequest.instanceId = nil
         
@@ -2887,10 +3158,13 @@ extension SegmentifyManager: CdpSessionResolving, CdpRequestBuilding {
             eventRequest.userID = sentUserId
         }
 
-        if eventRequest.sessionID == nil {
-            getUserIdAndSessionIdRequest {
+        if !hasActiveSession() {
+            getUserIdAndSessionIdRequest(success: {
                 completion(self.eventRequest.userID, self.eventRequest.sessionID)
-            }
+            }, failure: {
+                // No session could be obtained; the caller decides what that means.
+                completion(self.eventRequest.userID, nil)
+            })
         } else {
             completion(eventRequest.userID, eventRequest.sessionID)
         }
@@ -2911,6 +3185,16 @@ extension SegmentifyManager: CdpSessionResolving, CdpRequestBuilding {
     }
 }
 
+@available(*, deprecated, message: "Not part of the Segmentify SDK; it will be removed in a future release.")
 public func daysBetween(start: Date, end: Date) -> Int {
     return Calendar.current.dateComponents([.day], from: start, to: end).day!
+}
+
+/// A closure, so that it can be kept in a thread's dictionary.
+private final class ErrorHandlerBox {
+    let handler: (SegmentifyError) -> Void
+
+    init(_ handler: @escaping (SegmentifyError) -> Void) {
+        self.handler = handler
+    }
 }
