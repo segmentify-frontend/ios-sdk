@@ -1378,6 +1378,7 @@ public class SegmentifyManager : NSObject {
         if segmentifyObject.orderNo != nil {
             eventRequest.orderNo = segmentifyObject.orderNo
         }
+        eventRequest.coupon = segmentifyObject.coupon
         if segmentifyObject.lang != nil {
             eventRequest.lang = segmentifyObject.lang
         }
@@ -2134,6 +2135,7 @@ public class SegmentifyManager : NSObject {
         if let orderNo = orderNo {
             eventRequest.orderNo = orderNo
         }
+        eventRequest.coupon = nil
         
         if let lang = lang {
             eventRequest.lang = lang
