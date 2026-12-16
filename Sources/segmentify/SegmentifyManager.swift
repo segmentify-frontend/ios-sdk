@@ -121,12 +121,10 @@ public class SegmentifyManager : NSObject {
         return sessionKeepSecond
     }
 
-    public class func setConfig(apiKey: String?, dataCenterUrl : String, subDomain : String, authHeader: String? = nil) {
+    public class func setConfig(apiKey: String, dataCenterUrl: String, subDomain: String) {
         SegmentifyManager.setup.apiKey = apiKey
         SegmentifyManager.setup.dataCenterUrl = dataCenterUrl
         SegmentifyManager.setup.subDomain = subDomain
-        // Sent as the Authorization header exactly as given (e.g. "Basic <token>"); blank means not set
-        SegmentifyManager.setup.authHeader = SegmentifyAuth.authorizationValue(authHeader)
         segmentifySharedInstance = SegmentifyManager.init()
     }
     
@@ -158,11 +156,8 @@ public class SegmentifyManager : NSObject {
         super.init()
         self.eventRequest = SegmentifyRegisterRequest()
 
-        let authHeader = SegmentifyManager.setup.authHeader
-        eventRequest.authHeader = authHeader
-        let appkey = SegmentifyManager.setup.apiKey
-        guard authHeader != nil || appkey?.isEmpty == false else {
-            print("Error - you must set apiKey or authHeader in setConfig before accessing SegmentifyManager.shared")
+        guard let appkey = SegmentifyManager.setup.apiKey?.trimmingCharacters(in: .whitespacesAndNewlines), !appkey.isEmpty else {
+            print("Error - you must set apiKey in setConfig before accessing SegmentifyManager.shared")
             return
         }
         eventRequest.apiKey = appkey
@@ -988,19 +983,14 @@ public class SegmentifyManager : NSObject {
             return
         }
 
+        guard let url = SegmentifyManager.pushURL(path: "/native/subscription/push") else {
+            print("Segmentify - push subscription not sent: SDK is not configured")
+            return
+        }
         let encodedData = SegmentifyManager.subscriptionBody(for: segmentifyObject)
-        let dataCenter  = SegmentifyManager.setup.dataCenterUrlPush
-        
-        // apiKey query param only when no Authorization header is configured
-        let url = SegmentifyAuth.url(dataCenter! + "/native/subscription/push",
-                                     apiKey: SegmentifyManager.setup.apiKey,
-                                     authorization: SegmentifyManager.setup.authHeader)!
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        if let authHeader = SegmentifyManager.setup.authHeader {
-            request.setValue(authHeader, forHTTPHeaderField: "Authorization")
-        }
         request.httpBody = encodedData
         
         let task = URLSession.shared.dataTask(with: request) { data, response, error in
@@ -1047,19 +1037,14 @@ public class SegmentifyManager : NSObject {
             sendPushClick(segmentifyObject: model)
         }
 
+        guard let url = SegmentifyManager.pushURL(path: "/native/interaction/notification") else {
+            print("Segmentify - push interaction not sent: SDK is not configured")
+            return
+        }
         let encodedData = try? JSONEncoder().encode(segmentifyObject)
-        let dataCenter  = SegmentifyManager.setup.dataCenterUrlPush
-        
-        // apiKey query param only when no Authorization header is configured
-        let url = SegmentifyAuth.url(dataCenter! + "/native/interaction/notification",
-                                     apiKey: SegmentifyManager.setup.apiKey,
-                                     authorization: SegmentifyManager.setup.authHeader)!
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        if let authHeader = SegmentifyManager.setup.authHeader {
-            request.setValue(authHeader, forHTTPHeaderField: "Authorization")
-        }
         request.httpBody = encodedData
 
         let task = URLSession.shared.dataTask(with: request) { data, response, error in
@@ -1085,6 +1070,13 @@ public class SegmentifyManager : NSObject {
             return
         }
         sendNotificationInteraction(segmentifyObject: model)
+    }
+
+    /// Push endpoint URL on the push data center (setPushConfig) with ?apiKey=; nil when either is not set.
+    private static func pushURL(path: String) -> URL? {
+        return SegmentifyConnectionManager.url(baseUrl: SegmentifyManager.setup.dataCenterUrlPush,
+                                               path: path,
+                                               apiKey: SegmentifyManager.setup.apiKey)
     }
 
     static func pushInteractionModel(payload: SegmentifyPushPayload, type: NotificationType) -> NotificationModel? {
@@ -2799,9 +2791,6 @@ public class SegmentifyManager : NSObject {
             requestURL = URL(string: dataCenterUrl + "/get/key?count=2")!
         }
         let urlRequest: NSMutableURLRequest = NSMutableURLRequest(url: requestURL)
-        if let authHeader = SegmentifyManager.setup.authHeader {
-            urlRequest.setValue(authHeader, forHTTPHeaderField: "Authorization")
-        }
         let task = SegmentifyConnectionManager.urlSession.dataTask(with: urlRequest as URLRequest) {
             (data, response, error) -> Void in
             
@@ -2926,7 +2915,6 @@ extension SegmentifyManager: CdpSessionResolving, CdpRequestBuilding {
     func makeCdpRequest() -> SegmentifyRegisterRequest {
         let request = SegmentifyRegisterRequest()
         request.apiKey = eventRequest.apiKey
-        request.authHeader = eventRequest.authHeader
         request.dataCenterUrl = eventRequest.dataCenterUrl
         request.subdomain = eventRequest.subdomain
         request.sdkVersion = eventRequest.sdkVersion
