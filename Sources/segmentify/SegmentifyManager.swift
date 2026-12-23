@@ -229,7 +229,12 @@ public class SegmentifyManager : NSObject {
         }
     
     // MARK: Request Builders
+    private func startNewEvent() {
+        eventRequest.eventId = UUID().uuidString.lowercased()
+    }
+
     func setIDAndSendEvent() {
+        startNewEvent()
         if UserDefaults.standard.object(forKey: "UserSentUserId") != nil {
             eventRequest.userID = UserDefaults.standard.object(forKey: "UserSentUserId") as? String
         } else {
@@ -248,6 +253,7 @@ public class SegmentifyManager : NSObject {
     }
     
     func setIDAndSendEventWithCallback(callback: @escaping (_ recommendation: [RecommendationModel]) -> Void) {
+        startNewEvent()
         if self.eventRequest.sessionID == nil {
             self.getUserIdAndSessionIdRequest( success: { () -> Void in
                 self.sendEvent(callback: { (response: [RecommendationModel]) in
@@ -1783,6 +1789,7 @@ public class SegmentifyManager : NSObject {
     }
 
     @objc open func sendSearchPageView(segmentifyObject : SearchPageModel, callback: @escaping (_ searchResponse : SearchModel) -> Void) {
+        startNewEvent()
         eventRequest.eventName = SegmentifyManager.searchEventName
         eventRequest.interactionId = nil
         eventRequest.instanceId = nil
@@ -1823,6 +1830,7 @@ public class SegmentifyManager : NSObject {
     }
     
     open func sendFacetedSearchPageView(segmentifyObject : SearchFacetPageModel, callback: @escaping (_ facetedResponse : FacetedResponseModel) -> Void) {
+        startNewEvent()
         eventRequest.eventName = SegmentifyManager.searchEventName
         eventRequest.interactionId = nil
         eventRequest.instanceId = nil
@@ -2792,6 +2800,7 @@ extension SegmentifyManager: CdpSessionResolving, CdpRequestBuilding {
         request.token = eventRequest.token
         request.testMode = eventRequest.testMode
         request.extra = eventRequest.extra
+        request.eventId = UUID().uuidString.lowercased()
         return request
     }
 }

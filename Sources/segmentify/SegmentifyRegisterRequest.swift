@@ -99,6 +99,7 @@ public class SegmentifyRegisterRequest : NSObject,SegmentifyRequestProtocol {
     var ordering:FacetedOrdering?
     var filters:[Any]?
     var userTraitsProperties: [String: Any]?
+    internal var eventId:String?
     
     var extra: [AnyHashable: Any] = [AnyHashable: Any]()
     
@@ -225,6 +226,7 @@ public class SegmentifyRegisterRequest : NSObject,SegmentifyRequestProtocol {
         self.ordering = nil
         self.filters = nil
         self.userTraitsProperties = nil
+        self.eventId = nil
     }
     
     
@@ -275,6 +277,10 @@ public class SegmentifyRegisterRequest : NSObject,SegmentifyRequestProtocol {
         
         if let eventName = self.eventName {
             dictionary["name"] = eventName as Any?
+        }
+
+        if let eventId = self.eventId {
+            dictionary["eventId"] = eventId as Any?
         }
         
         if let testMode = self.testMode {
