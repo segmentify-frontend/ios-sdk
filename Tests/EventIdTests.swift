@@ -15,6 +15,7 @@ final class EventIdTests: XCTestCase {
         URLProtocol.unregisterClass(MockURLProtocol.self)
         MockURLProtocol.requestHandler = nil
         SegmentifyTestSupport.resetTestNetworking()
+        SegmentifyTestSupport.clearSessionDefaults()
         super.tearDown()
     }
 
@@ -52,6 +53,7 @@ final class EventIdTests: XCTestCase {
 
     func testEventSentAfterSessionFetchCarriesEventId() {
         manager.testingClearNetworkSession()
+        SegmentifyTestSupport.seedSessionDefaults()
 
         let sentRequest = captureEvent {
             self.manager.sendWishlistAdd(productId: "p1")
