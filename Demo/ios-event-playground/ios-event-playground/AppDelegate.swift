@@ -9,14 +9,20 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
         _ application: UIApplication,
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
     ) -> Bool {
+        // Before the SDK is configured, so its first key request is in the drawer too.
+        Sdk.observeRequests()
         SegmentifyConfiguration.apply()
+        // Before the first event, so no coupon campaign of its response is missed.
+        Sdk.observeCouponCampaigns()
         FirebaseApp.configure()
 
         UNUserNotificationCenter.current().delegate = self
         Messaging.messaging().delegate = self
 
-        SegmentifyConfiguration.triggerInitialPageView()
+        // The Home tab sends the first page view (Demo/HomeView.swift).
         application.registerForRemoteNotifications()
+        // A permission given in an earlier run; asking is the push screen's button.
+        PushSystem.readPermission()
         return true
     }
 
@@ -25,8 +31,6 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
         didRegisterForRemoteNotificationsWithDeviceToken deviceToken: Data
     ) {
         Messaging.messaging().apnsToken = deviceToken
-        let hex = deviceToken.map { String(format: "%02.2hhx", $0) }.joined()
-        print("APNs device token: \(hex)")
     }
 
     func application(
@@ -38,34 +42,44 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
 }
 
 extension AppDelegate: UNUserNotificationCenterDelegate {
+    /// A notification arrived while the app is open: report its view and show it.
     func userNotificationCenter(
         _ center: UNUserNotificationCenter,
         willPresent notification: UNNotification,
         withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
     ) {
-        // handlePushReceived sends the VIEW interaction with instanceId (incl. FCM's
-        // gcm.notification.instanceId), the reference ids (correlationId, mccCampaignId,
-        // notificationId, subscriptionId, userId) and providerType from the payload
-        let payload = SegmentifyPushPayload(userInfo: notification.request.content.userInfo)
-        SegmentifyManager.sharedManager().handlePushReceived(payload)
+        let userInfo = notification.request.content.userInfo
+        DispatchQueue.main.async {
+            Sdk.push.received(SdkPushEvents.shared.notice(for: userInfo))
+        }
         completionHandler([.banner, .sound, .badge])
     }
 
+    /// A notification was tapped: report the click and open what its link names.
+    /// A dismissal is not a tap.
     func userNotificationCenter(
         _ center: UNUserNotificationCenter,
         didReceive response: UNNotificationResponse,
         withCompletionHandler completionHandler: @escaping () -> Void
     ) {
-        SegmentifyManager.sharedManager().handlePushNotificationResponse(
-            response: response,
-            completion: completionHandler
-        )
+        let userInfo = response.notification.request.content.userInfo
+        let action = response.actionIdentifier
+        if action != UNNotificationDismissActionIdentifier {
+            DispatchQueue.main.async {
+                let notice = SdkPushEvents.shared.notice(for: userInfo)
+                Sdk.push.tapped(notice, actionId: action == UNNotificationDefaultActionIdentifier ? nil : action)
+            }
+        }
+        completionHandler()
     }
 }
 
 extension AppDelegate: MessagingDelegate {
     func messaging(_ messaging: Messaging, didReceiveRegistrationToken fcmToken: String?) {
-        print("FCM Token: \(String(describing: fcmToken))")
+        // The event playground listens for this.
         NotificationCenter.default.post(name: .fcmTokenUpdated, object: fcmToken)
+        if let fcmToken = fcmToken {
+            DispatchQueue.main.async { Sdk.push.tokenIs(fcmToken) }
+        }
     }
 }

@@ -118,7 +118,7 @@ public class SegmentifyPushNotificationHandler {
                 )
                 content.attachments = [attachment]
             } catch {
-                print("Segmentify: Failed to attach notification image: \(error)")
+                SegmentifyLog.log("Failed to attach notification image: \(error)")
             }
         }
         task.resume()

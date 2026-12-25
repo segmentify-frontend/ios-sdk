@@ -229,32 +229,93 @@ final class PushClickInteractionTests: XCTestCase {
         XCTAssertEqual(json?["userId"] as? String, "push-user")
     }
 
-    func testBlankReferenceIdsAreDroppedBeforeSending() {
+    func testBlankReferenceIdsAreNotSentAndTheAppsObjectStaysAsItWas() {
         let legacyPosted = expectation(description: "legacy notification interaction posted")
-        MockURLProtocol.requestHandler = stubAllRequests(onLegacyNotification: { legacyPosted.fulfill() })
-        let model = makeClick(instanceId: "psh_abc", interactionId: nil)
-        model.mccCampaignId = ""
-        model.notificationId = " "
-        model.subscriptionId = ""
-
-        manager.sendNotificationInteraction(segmentifyObject: model)
-
-        wait(for: [legacyPosted], timeout: 3)
-        XCTAssertNil(model.mccCampaignId)
-        XCTAssertNil(model.notificationId)
-        XCTAssertNil(model.subscriptionId)
-    }
-
-    func testBlankCorrelationIdIsDroppedBeforeSending() {
-        let legacyPosted = expectation(description: "legacy notification interaction posted")
-        MockURLProtocol.requestHandler = stubAllRequests(onLegacyNotification: { legacyPosted.fulfill() })
+        var body: [AnyHashable: Any] = [:]
+        MockURLProtocol.requestHandler = { request in
+            if request.url?.path == "/native/interaction/notification" {
+                body = Self.jsonBody(of: request)
+                legacyPosted.fulfill()
+            }
+            return (SegmentifyTestSupport.httpResponse(for: request), try SegmentifyTestSupport.emptyEventResponse())
+        }
         let model = makeClick(instanceId: "psh_abc", interactionId: nil)
         model.correlationId = " "
+        model.mccCampaignId = ""
+        model.notificationId = " "
+        model.subscriptionId = "sub-1"
 
         manager.sendNotificationInteraction(segmentifyObject: model)
 
         wait(for: [legacyPosted], timeout: 3)
-        XCTAssertNil(model.correlationId)
+        XCTAssertEqual(body["instanceId"] as? String, "psh_abc")
+        XCTAssertNil(body["correlationId"])
+        XCTAssertNil(body["mccCampaignId"])
+        XCTAssertNil(body["notificationId"])
+        XCTAssertEqual(body["subscriptionId"] as? String, "sub-1")
+        XCTAssertEqual(model.correlationId, " ")
+        XCTAssertEqual(model.mccCampaignId, "")
+    }
+
+    /// SFY-30720: a push click is an event like any other, so each has an id of its own.
+    func testEveryPushClickEventHasItsOwnEventId() throws {
+        let sent = expectation(description: "two push interactions dispatched")
+        sent.expectedFulfillmentCount = 2
+        let lock = NSLock()
+        var ids: [String] = []
+        MockURLProtocol.requestHandler = stubAllRequests(onInteraction: { body in
+            lock.lock(); ids.append(body["eventId"] as? String ?? ""); lock.unlock()
+            sent.fulfill()
+        })
+
+        manager.sendNotificationInteraction(segmentifyObject: makeClick(instanceId: "psh_1", interactionId: nil))
+        manager.sendNotificationInteraction(segmentifyObject: makeClick(instanceId: "psh_1", interactionId: nil))
+
+        wait(for: [sent], timeout: 3)
+        lock.lock(); defer { lock.unlock() }
+        XCTAssertEqual(Set(ids).count, 2)
+        for id in ids {
+            XCTAssertNotNil(UUID(uuidString: id), "not a UUID: \(id)")
+        }
+    }
+
+    /// A button tap carries both the button (SFY-24754) and what the push sent along (CON-6494).
+    func testAButtonTapCarriesItsActionIdAndTheReferenceIds() throws {
+        let payload = SegmentifyPushPayload(userInfo: [
+            "instanceId": "psh_abc", "correlationId": "corr-1", "mccCampaignId": "mcc-1", "notificationId": "notif-1",
+            "subscriptionId": "sub-1", "userId": "push-user", "aps": ["category": "segmentify_2"]
+        ])
+
+        let model = try XCTUnwrap(SegmentifyManager.pushInteractionModel(payload: payload, type: .CLICK, actionIdentifier: "action1"))
+        let body = try XCTUnwrap(SegmentifyManager.interactionPayload(for: model))
+
+        XCTAssertEqual((body["params"] as? [String: Any])?["actionId"] as? String, "action1")
+        XCTAssertEqual(body["correlationId"] as? String, "corr-1")
+        XCTAssertEqual(body["mccCampaignId"] as? String, "mcc-1")
+        XCTAssertEqual(body["notificationId"] as? String, "notif-1")
+        XCTAssertEqual(body["subscriptionId"] as? String, "sub-1")
+        XCTAssertEqual(body["userId"] as? String, "push-user")
+    }
+
+    /// What `handlePushNotificationResponse` reports and opens. The response itself cannot be built in a test.
+    func testATapOpensTheTappedButtonsLinkElseThePushsAndADismissalOpensNothing() {
+        let payload = SegmentifyPushPayload(userInfo: [
+            "instanceId": "psh_abc", "deeplink": "app://push", "aps": ["category": "segmentify_2"],
+            "actions": [["title": "Buy", "deeplink": "app://buy"], ["title": "Later"]]
+        ])
+        let body = "com.apple.UNNotificationDefaultActionIdentifier"
+        let dismiss = SegmentifyManager.dismissActionIdentifier
+
+        XCTAssertEqual(SegmentifyManager.tapLink(of: payload, actionIdentifier: body)?.absoluteString, "app://push")
+        XCTAssertEqual(SegmentifyManager.tapLink(of: payload, actionIdentifier: "action0")?.absoluteString, "app://buy")
+        XCTAssertEqual(SegmentifyManager.tapLink(of: payload, actionIdentifier: "action1")?.absoluteString, "app://push")
+        XCTAssertNil(SegmentifyManager.tapLink(of: payload, actionIdentifier: dismiss))
+        XCTAssertTrue(SegmentifyManager.reportsTap(on: payload, actionIdentifier: "action0"))
+        XCTAssertFalse(SegmentifyManager.reportsTap(on: payload, actionIdentifier: dismiss))
+
+        let foreign = SegmentifyPushPayload(userInfo: ["deeplink": "app://other"])
+        XCTAssertNil(SegmentifyManager.tapLink(of: foreign, actionIdentifier: body))
+        XCTAssertFalse(SegmentifyManager.reportsTap(on: foreign, actionIdentifier: body))
     }
 
     func testClickDoesNotLeakPushFieldsIntoSharedRequest() {
@@ -324,6 +385,35 @@ final class PushClickInteractionTests: XCTestCase {
 
         XCTAssertEqual(NotificationModel.fromPush(userInfo: userInfo, type: .VIEW).providerType, .APNS)
         XCTAssertEqual(NotificationModel.fromPush(userInfo: userInfo, type: .CLICK).providerType, .APNS)
+    }
+
+    // SFY-24754: a button tap's request carries params.actionId, a body tap's does not.
+    func testButtonTapPostsActionIdAndBodyTapDoesNot() throws {
+        let lock = NSLock()
+        var bodies: [[String: Any]] = []
+        let posted = expectation(description: "two push clicks posted")
+        posted.expectedFulfillmentCount = 2
+        MockURLProtocol.requestHandler = { request in
+            if request.url?.absoluteString.contains("/native/interaction/notification") == true {
+                lock.lock(); bodies.append(SegmentifyTestSupport.requestBody(of: request) ?? [:]); lock.unlock()
+                posted.fulfill()
+            }
+            return (SegmentifyTestSupport.httpResponse(for: request), try SegmentifyTestSupport.emptyEventResponse())
+        }
+        func push(_ instanceId: String) -> SegmentifyPushPayload {
+            SegmentifyPushPayload(userInfo: ["instanceId": instanceId, "aps": ["category": "segmentify_2"]])
+        }
+
+        manager.handlePushClicked(push("psh_button"), actionIdentifier: "action1")
+        manager.handlePushClicked(push("psh_body"), actionIdentifier: "com.apple.UNNotificationDefaultActionIdentifier")
+
+        wait(for: [posted], timeout: 3)
+        lock.lock(); defer { lock.unlock() }
+        let button = try XCTUnwrap(bodies.first { $0["instanceId"] as? String == "psh_button" })
+        XCTAssertEqual(button["type"] as? String, "CLICK")
+        XCTAssertEqual((button["params"] as? [String: Any])?["actionId"] as? String, "action1")
+        let bodyTap = try XCTUnwrap(bodies.first { $0["instanceId"] as? String == "psh_body" })
+        XCTAssertNil((bodyTap["params"] as? [String: Any])?["actionId"])
     }
 
     private func makeClick(instanceId: String, interactionId: String?) -> NotificationModel {

@@ -15,3 +15,10 @@ protocol SegmentifyRequestProtocol {
     
     func toDictionary() -> Dictionary<AnyHashable, Any>
 }
+
+extension SegmentifyRequestProtocol {
+    /// False for a request built before SegmentifyManager.config, or with a blank apiKey or URL.
+    var isConfigured: Bool {
+        ![apiKey, dataCenterUrl].contains { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    }
+}

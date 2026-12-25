@@ -1,8 +1,19 @@
 import Foundation
 import Segmentify
 
-/// Segmentify + Firebase push settings from `Demo/native-push-app`.
+/// The account both demo apps (iOS and Android) run against: the Segmentify
+/// Playground web shop, Vela Market. Its catalog is the demo's catalog.
+/// These are production endpoints of an account that exists for playground use.
+///
+/// The Firebase project (`GoogleService-Info.plist`) is `segmentify-playground`,
+/// the one this account's push settings name. The bundle id is still the one
+/// of `Demo/native-push-app`. Firebase has no APNs key for it yet, so no
+/// notification reaches the app.
 enum SegmentifyPushConfiguration {
+    static var apiKey: String { DemoEnvironment.apiKey }
+    static var dataCenterUrl: String { DemoEnvironment.dataCenterUrl }
+    static var pushDataCenterUrl: String { DemoEnvironment.pushDataCenterUrl }
+    static var subDomain: String { DemoEnvironment.subDomain }
     static let permissionInfoUserId = "2"
 
     static func apply() {
@@ -10,15 +21,15 @@ enum SegmentifyPushConfiguration {
     }
 }
 
-/// Backend settings for this demo. The defaults are Segmentify QA. To run against another
+/// Backend settings for this demo. The defaults are the playground account above. To run against another
 /// environment (e.g. Unifonic), override any value without editing code, either as an
 /// environment variable in the scheme (Edit Scheme > Run > Arguments) or in a gitignored
 /// Secrets.plist in the app target. See Demo/README.md and Demo/Secrets.example.plist.
 enum DemoEnvironment {
-    static var apiKey: String { value("SEGMENTIFY_API_KEY") ?? "5c571072-068e-40c5-8dbc-d8448158de19" }
-    static var dataCenterUrl: String { value("SEGMENTIFY_DATA_CENTER_URL") ?? "https://gandalf-qa.segmentify.com" }
-    static var pushDataCenterUrl: String { value("SEGMENTIFY_PUSH_DATA_CENTER_URL") ?? "https://gimli-qa.segmentify.com" }
-    static var subDomain: String { value("SEGMENTIFY_SUB_DOMAIN") ?? "demo.segmentify.com" }
+    static var apiKey: String { value("SEGMENTIFY_API_KEY") ?? "6ad184bc-1561-432c-9422-fc862a8ee59a" }
+    static var dataCenterUrl: String { value("SEGMENTIFY_DATA_CENTER_URL") ?? "https://per2.segmentify.com" }
+    static var pushDataCenterUrl: String { value("SEGMENTIFY_PUSH_DATA_CENTER_URL") ?? "https://psh2.segmentify.com" }
+    static var subDomain: String { value("SEGMENTIFY_SUB_DOMAIN") ?? "playground.segmentify.com" }
 
     static func apply() {
         SegmentifyManager.setConfig(
