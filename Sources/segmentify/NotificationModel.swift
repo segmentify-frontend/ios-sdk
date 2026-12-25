@@ -18,6 +18,8 @@ public class NotificationModel: Codable {
     public var mccCampaignId:String?
     public var notificationId:String?
     public var subscriptionId:String?
+    /// A Firebase server key is a secret and does not belong in an app.
+    @available(*, deprecated, message: "Do not put a Firebase server key in the app. Set providerType instead.")
     public var firebaseServerKey:String?
     public var type:NotificationType?
     public var topic:String?
@@ -31,22 +33,16 @@ public class NotificationModel: Codable {
     private var os:String?
 
     public init() {
-        
-        if(self.type != NotificationType.PERMISSION_INFO){
-            self.deviceToken = nil
-        }
-        
         self.os = "IOS"
         self.osVersion = UIDevice.current.systemVersion
         self.userId = UserDefaults.standard.object(forKey: "SEGMENTIFY_USER_ID") as? String
         
-        let email_ = UserDefaults.standard.object(forKey: "SEGMENTIFY_EMAIL") as? String
-        let username_ = UserDefaults.standard.object(forKey: "SEGMENTIFY_USERNAME") as? String
+        self.email = SegmentifyIdentity.email
+        self.userName = SegmentifyIdentity.username
         
-        if(email_?.isEmpty == false){  self.email = email_}
-        if(username_?.isEmpty == false){  self.userName = username_}
-        
-        if(self.firebaseServerKey?.isEmpty == true){ self.providerType = ProviderType.APNS } else { self.providerType = ProviderType.FIREBASE}
+        // FIREBASE unless the app sets providerType: what every version so far
+        // sent (the firebaseServerKey check could never be true here).
+        self.providerType = ProviderType.FIREBASE
         
     }
 
@@ -76,20 +72,8 @@ public class NotificationModel: Codable {
         return model
     }
 
-    /// Drops blank reference ids (push-sender sends "" when it has none, and an app may set them by hand)
-    /// so they are not reported.
-    func dropBlankReferenceIds() {
-        correlationId = NotificationModel.nonBlank(correlationId)
-        mccCampaignId = NotificationModel.nonBlank(mccCampaignId)
-        notificationId = NotificationModel.nonBlank(notificationId)
-        subscriptionId = NotificationModel.nonBlank(subscriptionId)
-    }
-
-    private static func nonBlank(_ value: String?) -> String? {
-        guard let value = value, !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            return nil
-        }
-        return value
-    }
+    /// What ties a VIEW/CLICK to the send request and the device. Push-sender sends "" when it has none, so a
+    /// blank one is left out of the request (see `SegmentifyManager.interactionPayload`).
+    static let referenceIdKeys = ["correlationId", "mccCampaignId", "notificationId", "subscriptionId"]
 }
 
